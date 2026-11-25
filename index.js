@@ -21,6 +21,7 @@ import { createConnection } from 'node:net'
 import {
   accessSync,
   constants as fsConstants,
+  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -28,13 +29,31 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import { homedir, tmpdir } from 'node:os'
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { Readable, Writable } from 'node:stream'
 import { client as createAcpClientApp, methods, ndJsonStream, PROTOCOL_VERSION } from '@agentclientprotocol/sdk'
+import { buildContextBridge, clipText, extractTextFromContent, formatContextBridgePrefix } from './lib/context-bridge.js'
+import { createCheckpointService, runGitSync } from './lib/checkpoints.js'
+import { syncDesktopModelsToAcpProfile as syncDesktopModelsToAcpProfileImpl } from './lib/profile-sync.js'
+import { createQuotaService, parseAntigravityQuotaOutput } from './lib/quota.js'
+import { closeAllSseSubscribers, deriveSessionTitleFromPrompt, emitHubEvent, subscribeHubEvents } from './lib/sse-hub.js'
+
+export {
+  buildContextBridge,
+  formatContextBridgePrefix,
+  subscribeHubEvents,
+  emitHubEvent,
+  closeAllSseSubscribers,
+  deriveSessionTitleFromPrompt,
+  parseAntigravityQuotaOutput,
+  createQuotaService,
+}
 
 export const name = 'acp-hub'
 export const inject = ['tools', 'sessions', 'subprocess', 'connection', 'commands']
@@ -44,7 +63,9 @@ const ZCODE_SESSION_ID_RE = /^sess_[A-Za-z0-9_-]+$/
 const MINIMAX_SESSION_ID_RE = /^mvs_[A-Za-z0-9_-]+$/
 const RESERVED_TOOL_NAMES = new Set([
   'read', 'write', 'edit', 'bash', 'glob', 'grep', 'subagent', 'subagent_fork',
-  'delegate_acp', 'list_acp_agents', 'acp-stop', 'list_roster_agents', 'delegate_to_roster_agent',
+  'delegate_acp', 'list_acp_agents', 'acp_set_model', 'acp_delete_session', 'acp_hibernate',
+  'acp_checkpoints', 'handoff_to_acp', 'acp-stop', 'acp-handoff',
+  'list_roster_agents', 'delegate_to_roster_agent',
 ])
 const MAX_STORED_SESSIONS = 300
 
@@ -129,9 +150,21 @@ function candidateBinDirs() {
     join(home, '.minimax-code', 'bin'),
     join(home, '.opencode', 'bin'),
     join(home, '.local', 'bin'),
-    '/opt/homebrew/bin',
-    '/usr/local/bin',
   ]
+  if (process.platform === 'win32') {
+    if (process.env.LOCALAPPDATA) {
+      dirs.push(join(process.env.LOCALAPPDATA, 'agy', 'bin'))
+      dirs.push(join(process.env.LOCALAPPDATA, 'Programs', 'agy'))
+      // Magpie's standalone Antigravity CLI distribution; it is not always on PATH
+      // (the desktop app and the agent shell can inherit different environments).
+      dirs.push(join(process.env.LOCALAPPDATA, 'magpie-agy-cli'))
+    }
+    if (process.env.APPDATA) {
+      dirs.push(join(process.env.APPDATA, 'npm'))
+    }
+  } else {
+    dirs.push('/opt/homebrew/bin', '/usr/local/bin')
+  }
   const nvmDir = join(home, '.nvm', 'versions', 'node')
   try {
     if (existsSync(nvmDir)) {
@@ -141,7 +174,7 @@ function candidateBinDirs() {
       }
     }
   } catch {}
-  const envPath = (process.env.PATH ?? '').split(':').filter(Boolean)
+  const envPath = (process.env.PATH ?? process.env.Path ?? '').split(delimiter).filter(Boolean)
   for (const entry of envPath) {
     if (!dirs.includes(entry)) dirs.push(entry)
   }
@@ -149,10 +182,11 @@ function candidateBinDirs() {
 }
 
 function buildRichEnv(extraEnv = {}) {
-  const richPath = candidateBinDirs().join(':')
+  const richPath = candidateBinDirs().join(delimiter)
   return {
     ...process.env,
     PATH: richPath,
+    ...(process.platform === 'win32' ? { Path: richPath } : {}),
     ...extraEnv,
   }
 }
@@ -161,7 +195,9 @@ function isExecutableFile(filePath) {
   try {
     const st = statSync(filePath)
     if (!st.isFile()) return false
-    accessSync(filePath, fsConstants.X_OK)
+    if (process.platform !== 'win32') {
+      accessSync(filePath, fsConstants.X_OK)
+    }
     return true
   } catch {
     return false
@@ -172,19 +208,110 @@ function expandHome(input) {
   const trimmed = String(input ?? '').trim()
   if (!trimmed) return ''
   if (trimmed === '~') return homedir()
-  if (trimmed.startsWith('~/')) return join(homedir(), trimmed.slice(2))
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) return join(homedir(), trimmed.slice(2))
   return trimmed
+}
+
+export function resolveAntigravityExecutable(homeOverride = null) {
+  const home = homeOverride || homedir()
+  const exeName = process.platform === 'win32' ? 'agy.exe' : 'agy'
+  if (process.env.AGY_BIN && isExecutableFile(process.env.AGY_BIN)) {
+    return process.env.AGY_BIN
+  }
+  const platformKey = `${process.platform}-${process.arch}`
+  const t3Base = join(home, '.t3', 'tools', 'antigravity-acp', platformKey)
+  try {
+    const activeDoc = readJsonSafe(join(t3Base, 'active.json'), null)
+    const releaseId = typeof activeDoc?.releaseId === 'string' ? activeDoc.releaseId.trim() : ''
+    if (releaseId) {
+      const activeExe = join(t3Base, 'versions', releaseId, exeName)
+      if (isExecutableFile(activeExe)) return activeExe
+    }
+  } catch {}
+  try {
+    const versionsDir = join(t3Base, 'versions')
+    if (existsSync(versionsDir)) {
+      const entries = readdirSync(versionsDir)
+        .map(name => {
+          const exe = join(versionsDir, name, exeName)
+          try {
+            return isExecutableFile(exe) ? { exe, mtime: statSync(exe).mtimeMs } : null
+          } catch {
+            return null
+          }
+        })
+        .filter(Boolean)
+        .sort((a, b) => b.mtime - a.mtime)
+      if (entries.length > 0) return entries[0].exe
+    }
+  } catch {}
+  return null
+}
+
+export function resolveDshAcpLaunch() {
+  const resourcesInstallDir = typeof process.resourcesPath === 'string' && process.resourcesPath
+    ? join(process.resourcesPath, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh')
+    : ''
+  const installDir = process.env.DSH_INSTALL_DIR
+    || (resourcesInstallDir && existsSync(join(resourcesInstallDir, 'lib', 'bin.js')) ? resourcesInstallDir : '')
+    || (process.platform === 'win32'
+      ? 'C:\\Deepseek\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh'
+      : '')
+  const dshBin = installDir ? join(installDir, 'lib', 'bin.js') : ''
+  const candidateExe = (process.env.DSH_NODE_EXECUTABLE && isExecutableFile(process.env.DSH_NODE_EXECUTABLE))
+    ? process.env.DSH_NODE_EXECUTABLE
+    : ((typeof process.execPath === 'string' && /deepseek harness/i.test(process.execPath) && isExecutableFile(process.execPath))
+      ? process.execPath
+      : (process.platform === 'win32' && isExecutableFile('C:\\Deepseek\\DeepSeek Harness.exe')
+        ? 'C:\\Deepseek\\DeepSeek Harness.exe'
+        : ''))
+  if (candidateExe && dshBin) {
+    return {
+      command: candidateExe,
+      args: [dshBin, '--profile', 'acp'],
+      env: { ELECTRON_RUN_AS_NODE: '1' },
+    }
+  }
+  return {
+    command: 'dsh',
+    args: ['--profile', 'acp'],
+    env: {},
+  }
 }
 
 function resolveExecutable(command) {
   const expanded = expandHome(command)
   if (!expanded) return null
-  if (expanded.includes('/')) {
-    return isExecutableFile(expanded) ? expanded : null
+  if (expanded === 'agy-auto') {
+    return resolveAntigravityExecutable() || resolveExecutable('agy')
   }
+  const hasSep = expanded.includes('/') || expanded.includes('\\') || isAbsolute(expanded)
+  if (hasSep) {
+    if (isExecutableFile(expanded)) return expanded
+    if (process.platform === 'win32' && !/\.(?:exe|cmd|bat|com)$/i.test(expanded)) {
+      for (const ext of ['.exe', '.cmd', '.bat', '.com']) {
+        if (isExecutableFile(expanded + ext)) return expanded + ext
+      }
+    }
+    // Dynamic recovery when a previously saved T3 Antigravity version hash was rotated
+    if (/[\\/]\.t3[\\/]tools[\\/]antigravity-acp[\\/]/i.test(expanded)) {
+      const refreshed = resolveAntigravityExecutable()
+      if (refreshed) return refreshed
+    }
+    return null
+  }
+  const winExts = process.platform === 'win32' && !/\.(?:exe|cmd|bat|com)$/i.test(expanded)
+    ? ['', '.exe', '.cmd', '.bat', '.com']
+    : ['']
   for (const dir of candidateBinDirs()) {
-    const full = join(dir, expanded)
-    if (isExecutableFile(full)) return full
+    for (const ext of winExts) {
+      const full = join(dir, expanded + ext)
+      if (isExecutableFile(full)) return full
+    }
+  }
+  if (/^agy(?:\.exe)?$/i.test(expanded)) {
+    const managed = resolveAntigravityExecutable()
+    if (managed) return managed
   }
   return null
 }
@@ -234,7 +361,7 @@ export function parseCommandLine(raw) {
       quote = ch
     } else if (ch === '\\') {
       inToken = true
-      if (i + 1 < str.length) {
+      if (i + 1 < str.length && (str[i + 1] === '"' || str[i + 1] === "'" || /\s/.test(str[i + 1]))) {
         cur += str[i + 1]
         i += 1
       } else {
@@ -274,7 +401,31 @@ export function formatCommandLine(command, args = []) {
 /* Built-in ACP Presets & Brand Icon Resolution                               */
 /* -------------------------------------------------------------------------- */
 
+const DSH_ACP_LAUNCH = resolveDshAcpLaunch()
+
 const PRESET_TEMPLATES = [
+  {
+    id: 'antigravity',
+    name: 'Google Antigravity',
+    iconKey: 'antigravity',
+    candidates: ['agy-auto', 'agy'],
+    args: ['acp'],
+    env: {},
+    permission: 'allow',
+    whenToUse: '调用 Google 官方 Antigravity ACP Agent（Gemini 4 / Claude / GPT-OSS），原生 OAuth 登录，支持会话内热切模型与思考档位。',
+    loginHint: '首次使用请在终端运行一次 agy 完成 Google 原生 OAuth 登录（自动动态追踪 T3 托管版 active.json）。',
+  },
+  {
+    id: 'dsh-acp',
+    name: 'DSH-ACP',
+    iconKey: 'dsh-acp',
+    candidates: [DSH_ACP_LAUNCH.command, 'dsh'],
+    args: DSH_ACP_LAUNCH.args,
+    env: DSH_ACP_LAUNCH.env,
+    permission: 'allow',
+    whenToUse: '接入本地 DeepSeek Harness ACP profile（含 DeepSeek / Qwen / GLM / Google / AI Studio 全部已配置模型与 acp-plus 工具）。',
+    loginHint: '自动复用 ~/.dsh/.credentials.yaml 与 ~/.dsh/profiles/acp/cordis.patch.yml 配置。',
+  },
   {
     id: 'zcode',
     name: 'ZCode',
@@ -370,12 +521,16 @@ const ICON_FILES = {
   gemini: { file: 'gemini-cli.svg', mime: 'image/svg+xml' },
   'gemini-cli': { file: 'gemini-cli.svg', mime: 'image/svg+xml' },
   antigravity: { file: 'google-antigravity.svg', mime: 'image/svg+xml' },
+  'dsh-acp': { file: 'dsh-acp.svg', mime: 'image/svg+xml' },
+  dsh: { file: 'dsh-acp.svg', mime: 'image/svg+xml' },
   qoder: { file: 'qoder.svg', mime: 'image/svg+xml' },
   kimi: { file: 'kimi-code.svg', mime: 'image/svg+xml' },
 }
 
 function inferClientFamily(agentId, spec) {
   const hay = `${agentId ?? ''} ${basename(spec?.command ?? '')} ${spec?.name ?? ''}`.toLowerCase()
+  if (hay.includes('antigravity') || hay.includes('agy')) return 'antigravity'
+  if (hay.includes('dsh-acp') || hay.includes('deepseek harness') || agentId === 'dsh-acp') return 'dsh-acp'
   if (hay.includes('zcode')) return 'zcode'
   if (hay.includes('minimax') || hay.includes('mcode')) return 'minimax'
   if (hay.includes('codebuddy') || hay.includes('workbuddy')) return 'codebuddy'
@@ -384,7 +539,6 @@ function inferClientFamily(agentId, spec) {
   if (hay.includes('claude')) return 'claude'
   if (hay.includes('qoder')) return 'qoder'
   if (hay.includes('gemini')) return 'gemini'
-  if (hay.includes('antigravity') || hay.includes('agy')) return 'antigravity'
   if (hay.includes('kimi')) return 'kimi'
   return 'generic'
 }
@@ -1351,6 +1505,24 @@ export async function inspectExternalAgent(agentId, spec, ctx = null) {
 
 function runMacOpen(args) {
   return new Promise((resolvePromise, rejectPromise) => {
+    if (process.platform === 'win32') {
+      const list = Array.isArray(args) ? args : []
+      if (list[0] === '-R' && list[1]) {
+        execFile('explorer.exe', [`/select,${list[1]}`], { timeout: 5000 }, () => resolvePromise())
+        return
+      }
+      if (list[0] === '-t' && list[1]) {
+        execFile('notepad.exe', [list[1]], { timeout: 5000 }, (err) => (err ? rejectPromise(err) : resolvePromise()))
+        return
+      }
+      const target = list[list.length - 1]
+      if (!target) {
+        rejectPromise(new Error('missing target path'))
+        return
+      }
+      execFile('explorer.exe', [target], { timeout: 5000 }, () => resolvePromise())
+      return
+    }
     execFile('/usr/bin/open', args, { timeout: 5000 }, (err) => {
       if (err) rejectPromise(err)
       else resolvePromise()
@@ -1993,7 +2165,9 @@ export function normalizeAgentEntry(id, value, fallback = {}) {
     mode: pickOptionalStr('mode'),
     modeSource: pickOptionalStr('modeSource'),
     modeConfigId: pickOptionalStr('modeConfigId'),
-    permission: (raw.permission ?? base.permission) === 'reject' ? 'reject' : 'allow',
+    permission: (raw.permission ?? base.permission) === 'reject'
+      ? 'reject'
+      : ((raw.permission ?? base.permission) === 'ask-write' ? 'ask-write' : 'allow'),
     cwd: pickOptionalStr('cwd'),
     model: pickOptionalStr('model'),
     reasoning: pickOptionalStr('reasoning'),
@@ -2130,7 +2304,13 @@ function readContinuationLedger() {
   return doc.sessions && typeof doc.sessions === 'object' ? doc.sessions : {}
 }
 
+// Tombstones for sessions the user deleted. A cancelled run (or its deferred
+// post-turn checkpoint) can finish AFTER the delete request and would otherwise
+// recreate the ledger row it just removed.
+const deletedSessionIds = new Set()
+
 function recordContinuationEntry(childId, record) {
+  if (deletedSessionIds.has(childId)) return
   const sessions = readContinuationLedger()
   sessions[childId] = { ...(sessions[childId] ?? {}), ...record, updatedAt: Date.now() }
   const entries = Object.entries(sessions)
@@ -2139,6 +2319,7 @@ function recordContinuationEntry(childId, record) {
   try {
     atomicWriteJson(hubSessionsPath(), { sessions: Object.fromEntries(entries) })
   } catch {}
+  emitHubEvent('session', { childId })
 }
 
 function lookupContinuationEntry(resumeChildId) {
@@ -2238,6 +2419,7 @@ export function normalizeDisjointUsage(reported, context) {
 
 function querySqliteRows(dbPath, sql) {
   if (!dbPath || !existsSync(dbPath)) return null
+  if (process.platform === 'win32' && !existsSync('/usr/bin/sqlite3')) return null
   try {
     const out = execFileSync('/usr/bin/sqlite3', ['-readonly', '-json', dbPath, sql], {
       encoding: 'utf8',
@@ -2503,7 +2685,7 @@ export function resolveAgentContextWindow(family, specModel = '', catalogCurrent
   }
   if (/magpie/i.test(effectiveModel)) return 1_000_000
 
-  if (family === 'zcode' || family === 'gemini') return 1_000_000
+  if (family === 'zcode' || family === 'gemini' || family === 'antigravity' || family === 'dsh-acp') return 1_048_576
   if (family === 'minimax') return 512_000
   if (family === 'codex') return 400_000
   return 200_000
@@ -3287,8 +3469,44 @@ export function flushIncompleteAcpTools(stream, session, pending, reason) {
 /* -------------------------------------------------------------------------- */
 /* ACP Session Config Selection & Same-ChildId Session Acquisition            */
 /* -------------------------------------------------------------------------- */
+/* ACP Session Config Selection, ContextBridge Handoff & Session Acquisition  */
+/* -------------------------------------------------------------------------- */
 
-async function applyAcpSelection(ctx, agent, sessionId, spec) {
+export function flattenModelConfigOptions(rawOptions) {
+  const out = []
+  for (const item of Array.isArray(rawOptions) ? rawOptions : []) {
+    if (!item || typeof item !== 'object') continue
+    if (Array.isArray(item.options)) {
+      const groupId = String(item.group ?? item.id ?? '').trim()
+      const groupName = String(item.name ?? groupId).trim()
+      for (const sub of item.options) {
+        if (!sub || sub.value === undefined) continue
+        out.push({
+          value: String(sub.value),
+          name: String(sub.name ?? sub.value),
+          ...(groupId ? { group: groupId, groupName } : {}),
+          ...(typeof sub.description === 'string' && sub.description ? { description: sub.description } : {}),
+        })
+      }
+    } else if (item.value !== undefined) {
+      out.push({
+        value: String(item.value),
+        name: String(item.name ?? item.value),
+        ...(typeof item.description === 'string' && item.description ? { description: item.description } : {}),
+      })
+    }
+  }
+  return out
+}
+
+/* ContextBridge (`buildContextBridge`, `formatContextBridgePrefix`) lives in `./lib/context-bridge.js`. */
+
+export async function applyAcpSelection(ctx, agent, sessionId, spec, initialConfigOptions = null) {
+  let latestOptions = Array.isArray(initialConfigOptions) ? initialConfigOptions : []
+  const initialModelOpt = findModelConfigOption(latestOptions)
+  let effectiveModel = String(initialModelOpt?.currentValue ?? '')
+  let effectiveReasoning = typeof spec.reasoning === 'string' ? spec.reasoning : ''
+
   // 1. Apply native client permission/execution mode if configured
   if (typeof spec.mode === 'string' && spec.mode.length > 0) {
     if (spec.modeSource === 'setMode') {
@@ -3298,12 +3516,14 @@ async function applyAcpSelection(ctx, agent, sessionId, spec) {
         ctx.logger?.warn?.(`acp-hub: setMode ${spec.mode} failed: ${String(err?.message ?? err)}`)
       }
     } else {
+      const modeOpt = findModeConfigOption(latestOptions)
       const modeIds = spec.modeConfigId
         ? [spec.modeConfigId]
-        : ['mode', 'permissionMode', 'approval_policy']
+        : (modeOpt?.id ? [modeOpt.id] : ['mode', 'permissionMode', 'approval_policy'])
       for (const cid of modeIds) {
         try {
-          await agent.request(methods.agent.session.setConfigOption, { sessionId, configId: cid, value: spec.mode })
+          const resp = await agent.request(methods.agent.session.setConfigOption, { sessionId, configId: cid, value: spec.mode })
+          if (Array.isArray(resp?.configOptions)) latestOptions = resp.configOptions
           break
         } catch {}
       }
@@ -3312,24 +3532,67 @@ async function applyAcpSelection(ctx, agent, sessionId, spec) {
 
   // 2. Apply model BEFORE reasoning effort so per-model effort validation uses the new model
   if (typeof spec.model === 'string' && spec.model.length > 0) {
-    try {
-      await agent.request(methods.agent.session.setConfigOption, { sessionId, configId: 'model', value: spec.model })
-    } catch (error) {
-      ctx.logger?.warn?.(`acp-hub: set model=${spec.model} failed: ${String(error?.message ?? error)}`)
+    const modelOpt = findModelConfigOption(latestOptions)
+    const modelConfigId = modelOpt?.id || 'model'
+    if (String(modelOpt?.currentValue ?? '') !== spec.model) {
+      try {
+        const resp = await agent.request(methods.agent.session.setConfigOption, {
+          sessionId,
+          configId: modelConfigId,
+          value: spec.model,
+        })
+        if (Array.isArray(resp?.configOptions)) {
+          latestOptions = resp.configOptions
+        }
+        const postOpt = findModelConfigOption(latestOptions)
+        effectiveModel = String(postOpt?.currentValue ?? spec.model)
+      } catch (error) {
+        ctx.logger?.warn?.(`acp-hub: set ${modelConfigId}=${spec.model} failed: ${String(error?.message ?? error)}`)
+        effectiveModel = String(modelOpt?.currentValue ?? '')
+      }
+    } else {
+      effectiveModel = spec.model
     }
+  } else {
+    const modelOpt = findModelConfigOption(latestOptions)
+    if (modelOpt?.currentValue) effectiveModel = String(modelOpt.currentValue)
   }
 
-  // 3. Apply reasoning effort using detected configId (with safe fallbacks)
+  // 3. Apply reasoning effort with T3-style lazy downgrade:
+  //    drop unoffered reasoning values cleanly when the newly selected model does not advertise them.
   if (typeof spec.reasoning === 'string' && spec.reasoning.length > 0) {
-    const rIds = spec.reasoningConfigId
-      ? [spec.reasoningConfigId]
-      : ['reasoning_effort', 'thinkingEffort', 'thought_level', 'effort']
-    for (const cid of rIds) {
-      try {
-        await agent.request(methods.agent.session.setConfigOption, { sessionId, configId: cid, value: spec.reasoning })
-        break
-      } catch {}
+    const rOpt = findReasoningConfigOption(latestOptions)
+    if (latestOptions.length > 0 && !rOpt) {
+      ctx.logger?.info?.(`acp-hub: lazy-downgrade dropped reasoning=${spec.reasoning} (model exposes no reasoning option)`)
+      effectiveReasoning = ''
+    } else if (rOpt && Array.isArray(rOpt.options) && rOpt.options.length > 0
+      && !rOpt.options.some(o => String(o?.value) === spec.reasoning)) {
+      ctx.logger?.info?.(`acp-hub: lazy-downgrade dropped unsupported reasoning=${spec.reasoning}`)
+      effectiveReasoning = String(rOpt.currentValue ?? '')
+    } else {
+      const rIds = rOpt?.id
+        ? [rOpt.id]
+        : (spec.reasoningConfigId
+          ? [spec.reasoningConfigId]
+          : ['reasoning_effort', 'thinkingEffort', 'thought_level', 'effort'])
+      let applied = false
+      for (const cid of rIds) {
+        try {
+          const resp = await agent.request(methods.agent.session.setConfigOption, {
+            sessionId,
+            configId: cid,
+            value: spec.reasoning,
+          })
+          if (Array.isArray(resp?.configOptions)) latestOptions = resp.configOptions
+          applied = true
+          break
+        } catch {}
+      }
+      if (!applied) effectiveReasoning = ''
     }
+  } else {
+    const rOpt = findReasoningConfigOption(latestOptions)
+    if (rOpt?.currentValue) effectiveReasoning = String(rOpt.currentValue)
   }
 
   // 4. Apply any extra custom config keys
@@ -3337,11 +3600,14 @@ async function applyAcpSelection(ctx, agent, sessionId, spec) {
     if (typeof raw !== 'string' || raw.length === 0) continue
     if (configId === 'model' || REASONING_CONFIG_IDS.has(configId) || MODE_CONFIG_IDS.has(configId)) continue
     try {
-      await agent.request(methods.agent.session.setConfigOption, { sessionId, configId, value: raw })
+      const resp = await agent.request(methods.agent.session.setConfigOption, { sessionId, configId, value: raw })
+      if (Array.isArray(resp?.configOptions)) latestOptions = resp.configOptions
     } catch (error) {
       ctx.logger?.warn?.(`acp-hub: set ${configId}=${raw} failed: ${String(error?.message ?? error)}`)
     }
   }
+
+  return { effectiveModel, effectiveReasoning, configOptions: latestOptions }
 }
 
 export function wrapPersistenceHandle(ctx, session, handle) {
@@ -3501,6 +3767,277 @@ function composeTaskPrompt(spec, rawTask, isResume) {
 /* -------------------------------------------------------------------------- */
 
 const activeRuns = new Map()
+const warmSessions = new Map()
+const pendingPermissions = new Map()
+/** Recent client-side composer diagnostics (mount / unmount / render-error), newest last. */
+const composerDebugLog = []
+export const DEFAULT_IDLE_HIBERNATE_MS = 20 * 60 * 1000
+const PERMISSION_WAIT_TIMEOUT_MS = 5 * 60 * 1000
+
+/**
+ * Commit a native DSH `session/title` event via `SessionTitleService.rename()` when available,
+ * falling back to a spec-compliant `session/title` append so the sidebar, header, and search
+ * index show a real title instead of a generic placeholder.
+ */
+export function applySessionAutoTitle(ctx, session, rawPrompt, fallbackTitle = 'ACP 会话') {
+  if (!session) return ''
+  const title = deriveSessionTitleFromPrompt(rawPrompt, fallbackTitle)
+  if (!title) return ''
+  try {
+    const titleSvc = ctx?.get?.('sessionTitle')
+    if (titleSvc && typeof titleSvc.rename === 'function') {
+      const snap = titleSvc.rename(session, title)
+      return snap?.title || title
+    }
+  } catch {}
+  try {
+    safeAppendEvent(session, 'session/title', {
+      title,
+      messageSeqs: [],
+      source: { kind: 'user' },
+    }, undefined, ctx)
+    return title
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * Herdr 5-state machine:
+ * - `blocked`: agent is waiting on user approval / permission decision
+ * - `working`: agent turn is actively running
+ * - `done`: agent completed a turn and user has not viewed/acknowledged it yet
+ * - `error`: last turn ended in error or abort (and not yet acknowledged)
+ * - `idle`: ready for input and already viewed
+ */
+/**
+ * Herdr-style session state: `blocked` > `working` > `done` > `error` > `idle` > `unknown`.
+ *
+ * `unknown` exists on purpose (Vibex: "读不到时状态是「未知」，而不是猜成空闲"). A session with
+ * no live run and no settled turn — never started, or hibernated before its first turn — cannot
+ * be observed, and reporting it as `idle` would be a guess that hides a broken session.
+ */
+export function deriveHerdrSessionStatus(childId, activeRun = null, ledgerRecord = null, hasPendingPerm = false) {
+  if (hasPendingPerm || (activeRun && activeRun.status === 'blocked')) return 'blocked'
+  if (activeRun) return 'working'
+  if (ledgerRecord?.unseenDone) return 'done'
+  if (ledgerRecord?.lastStopReason && ledgerRecord.lastStopReason !== 'completed' && ledgerRecord?.unseenError) {
+    return 'error'
+  }
+  if (!ledgerRecord) return 'unknown'
+  // A turn that actually settled is genuinely idle; anything less is unobservable.
+  if (typeof ledgerRecord.lastStopReason === 'string' && Number(ledgerRecord.turn ?? 0) > 0) return 'idle'
+  return 'unknown'
+}
+
+function clearWarmSessionIdleTimer(warm) {
+  if (warm?.idleTimer) {
+    clearTimeout(warm.idleTimer)
+    warm.idleTimer = null
+  }
+}
+
+export async function hibernateWarmSession(childId, reason = 'idle-timeout') {
+  const warm = warmSessions.get(childId)
+  // Approvals waiting on a process that is about to die can never be answered:
+  // resolve them first so neither the Promise nor its 5-minute timer leaks.
+  cancelAllPendingPermissions(childId)
+  if (!warm) return false
+  clearWarmSessionIdleTimer(warm)
+  warmSessions.delete(childId)
+  warm.disposed = true
+  warm.activeTurnContext = null
+  await closeAndTerminateAcpChild(warm.agent, warm.remoteSessionId, warm.caps, warm.child)
+  const ledger = lookupContinuationEntry(childId)
+  if (ledger) {
+    recordContinuationEntry(childId, {
+      hibernatedAt: Date.now(),
+      hibernateReason: reason,
+    })
+  } else {
+    emitHubEvent('session', { childId })
+  }
+  return true
+}
+
+/** Hibernate only sessions that are not mid-turn and not awaiting approval. */
+export async function hibernateIdleWarmSessions(reason = 'idle-sweep') {
+  const ids = Array.from(warmSessions.keys())
+  let count = 0
+  let skipped = 0
+  for (const cid of ids) {
+    if (activeRuns.has(cid) || hasPendingPermission(cid)) {
+      skipped += 1
+      continue
+    }
+    if (await hibernateWarmSession(cid, reason)) count += 1
+  }
+  return { hibernated: count, skipped }
+}
+
+export async function hibernateAllWarmSessions(reason = 'plugin-disposed') {
+  const ids = Array.from(warmSessions.keys())
+  let count = 0
+  for (const cid of ids) {
+    if (await hibernateWarmSession(cid, reason)) count += 1
+  }
+  return count
+}
+
+function armWarmSessionIdleTimer(childId, idleMs = DEFAULT_IDLE_HIBERNATE_MS) {
+  const warm = warmSessions.get(childId)
+  if (!warm || warm.disposed) return
+  clearWarmSessionIdleTimer(warm)
+  warm.lastActiveAt = Date.now()
+  warm.idleTimer = setTimeout(() => {
+    if (!activeRuns.has(childId) && !hasPendingPermission(childId)) {
+      void hibernateWarmSession(childId, 'idle-timeout')
+    }
+  }, Math.max(1000, idleMs))
+  warm.idleTimer.unref?.()
+}
+
+/**
+ * Pending approvals, keyed by childId → Map<requestId, entry>.
+ * A single session may have several approvals in flight at once (parallel tool calls),
+ * so entries must never overwrite one another.
+ */
+const pendingPermissionEntries = (childId) => {
+  let bucket = pendingPermissions.get(childId)
+  if (!bucket) {
+    bucket = new Map()
+    pendingPermissions.set(childId, bucket)
+  }
+  return bucket
+}
+
+export function hasPendingPermission(childId) {
+  const bucket = pendingPermissions.get(childId)
+  return Boolean(bucket && bucket.size > 0 && childId)
+}
+
+export function firstPendingPermission(childId) {
+  const bucket = pendingPermissions.get(childId)
+  if (!bucket || bucket.size === 0) return null
+  return bucket.values().next().value || null
+}
+
+/** Resolve every waiting approval for a session (used on teardown / hibernate / cancel). */
+export function cancelAllPendingPermissions(childId) {
+  const bucket = pendingPermissions.get(childId)
+  if (!bucket || bucket.size === 0) return 0
+  pendingPermissions.delete(childId)
+  let count = 0
+  for (const [, entry] of bucket) {
+    if (entry.timer) clearTimeout(entry.timer)
+    try { entry.resolve({ outcome: { outcome: 'cancelled' } }) } catch {}
+    count += 1
+  }
+  const run = activeRuns.get(childId)
+  if (run && run.status === 'blocked') run.status = 'working'
+  emitHubEvent('permission', { childId, action: 'cancelled-all' })
+  return count
+}
+
+export function resolvePendingPermission(childId, { optionId = '', outcome = 'selected', requestId = '' } = {}) {
+  const bucket = pendingPermissions.get(childId)
+  if (!bucket || bucket.size === 0) return false
+  let targetId = requestId
+  if (!targetId) {
+    targetId = bucket.keys().next().value
+  }
+  const entry = bucket.get(targetId)
+  if (!entry) return false
+  bucket.delete(targetId)
+  if (bucket.size === 0) pendingPermissions.delete(childId)
+  if (entry.timer) clearTimeout(entry.timer)
+  const run = activeRuns.get(childId)
+  if (run && run.status === 'blocked' && !hasPendingPermission(childId)) {
+    run.status = 'working'
+  }
+  if (outcome === 'cancelled' || !optionId) {
+    entry.resolve({ outcome: { outcome: 'cancelled' } })
+  } else {
+    entry.resolve({ outcome: { outcome: 'selected', optionId } })
+  }
+  emitHubEvent('permission', { childId, requestId: targetId, action: outcome === 'cancelled' || !optionId ? 'cancelled' : 'resolved' })
+  return true
+}
+
+/* -------------------------------------------------------------------------- */
+/* T3-Style Hidden Git Ref Checkpoints & Profile Sync (Extracted Modules)     */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Locate a git executable.
+ *
+ * `resolveExecutable('git')` alone is not enough: the DSH host process does not always
+ * inherit the workspace-local mingit directory that the *tool* sandbox injects into PATH,
+ * so checkpoint capture silently produced zero snapshots while every shell looked fine.
+ * Probe env overrides, PATH, the workspace-local mingit shipped with DSH, then the usual
+ * install locations.
+ */
+export function resolveGitBinary(cwd = '') {
+  const envGit = (process.env.DSH_ACP_GIT || process.env.DSH_GIT || '').trim()
+  if (envGit && existsSync(envGit)) return envGit
+  const onPath = resolveExecutable('git')
+  if (onPath) return onPath
+  const candidates = []
+  if (cwd) {
+    let dir = cwd
+    for (let i = 0; i < 4; i += 1) {
+      candidates.push(join(dir, 'tools', 'git', 'mingit', 'cmd', 'git.exe'))
+      candidates.push(join(dir, 'tools', 'git', 'cmd', 'git.exe'))
+      candidates.push(join(dir, 'tools', 'git', 'bin', 'git.exe'))
+      const parent = dirname(dir)
+      if (!parent || parent === dir) break
+      dir = parent
+    }
+  }
+  for (const base of [
+    process.env.ProgramFiles,
+    process.env['ProgramFiles(x86)'],
+    process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'Programs') : '',
+  ]) {
+    if (base) candidates.push(join(base, 'Git', 'cmd', 'git.exe'))
+  }
+  for (const candidate of candidates) {
+    if (candidate && existsSync(candidate)) return candidate
+  }
+  return ''
+}
+
+let gitUnavailableWarned = false
+/** Recent checkpoint-capture diagnostics, newest last (surfaced via tool + session API). */
+const checkpointDiagnostics = []
+export function recordCheckpointDiagnostic(entry) {
+  try {
+    checkpointDiagnostics.push({ at: Date.now(), ...entry })
+    if (checkpointDiagnostics.length > 5) checkpointDiagnostics.splice(0, checkpointDiagnostics.length - 5)
+  } catch {}
+}
+export function lastCheckpointDiagnostic() {
+  return checkpointDiagnostics.length > 0 ? checkpointDiagnostics[checkpointDiagnostics.length - 1] : null
+}
+export function noteGitUnavailable(ctx, cwd) {
+  if (gitUnavailableWarned) return
+  gitUnavailableWarned = true
+  ctx?.logger?.warn?.(
+    'acp-hub: git 未找到，工作区快照（隐藏 Git Ref）不可用。'
+    + `已尝试 PATH、DSH_ACP_GIT、<cwd>/tools/git/mingit 与常见安装位置（cwd=${cwd || 'n/a'}）。`,
+  )
+}
+
+const checkpointService = createCheckpointService(resolveGitBinary, recordCheckpointDiagnostic)
+export const captureGitCheckpoint = checkpointService.captureGitCheckpoint
+export const summarizeGitCheckpointDiff = checkpointService.summarizeGitCheckpointDiff
+export const restoreGitCheckpoint = checkpointService.restoreGitCheckpoint
+
+const quotaService = createQuotaService()
+
+export function syncDesktopModelsToAcpProfile(homeDir = null) {
+  return syncDesktopModelsToAcpProfileImpl(homeDir, () => modelCatalogCache.clear())
+}
 
 function terminateChildProcess(child) {
   if (!child) return
@@ -3521,22 +4058,108 @@ function lookupCachedCatalogCurrent(resolvedCommand, spec) {
   return modelCatalogCache.get(baseKey)?.value?.current ?? ''
 }
 
+async function closeAndTerminateAcpChild(agent, remoteSessionId, caps, child) {
+  if (agent && remoteSessionId && (caps?.sessionCapabilities?.close || caps?.session_capabilities?.close)) {
+    try {
+      await withTimeout(
+        agent.request('session/close', { sessionId: remoteSessionId }),
+        900,
+      )
+    } catch {}
+  }
+  terminateChildProcess(child)
+  if (child?.done && typeof child.done.then === 'function') {
+    await Promise.race([
+      child.done.catch(() => {}),
+      new Promise(r => setTimeout(r, 320)),
+    ])
+  }
+}
+
+function sessionLatestSeq(session) {
+  try {
+    const events = typeof session?.snapshotEvents === 'function' ? session.snapshotEvents() : []
+    if (events.length === 0) return -1
+    const last = events[events.length - 1]
+    return typeof last?.seq === 'number' ? last.seq : events.length - 1
+  } catch {
+    return -1
+  }
+}
+
+export function planSessionRouteSwitch(priorRecord, requestedAgentKey, requestedSpec, agentsMap = null) {
+  const pending = priorRecord?.pendingSwitch && typeof priorRecord.pendingSwitch === 'object'
+    ? priorRecord.pendingSwitch
+    : null
+  const targetAgentKey = pending?.agentId || requestedAgentKey
+  const baseSpec = (agentsMap && targetAgentKey ? agentsMap.get(targetAgentKey) : null) || requestedSpec
+  if (!baseSpec || baseSpec.enabled === false) {
+    throw new Error(`目标 ACP 引擎 "${targetAgentKey}" 不存在或已停用，本次发送已阻止（未回退旧引擎）。`)
+  }
+  const hasExplicitModel = pending && typeof pending.model === 'string' && pending.model.trim().length > 0
+  const hasExplicitReasoning = pending && typeof pending.reasoning === 'string'
+  const effectiveSpec = {
+    ...baseSpec,
+    model: hasExplicitModel
+      ? pending.model.trim()
+      : (targetAgentKey === priorRecord?.agentId && priorRecord?.model ? priorRecord.model : baseSpec.model),
+    reasoning: hasExplicitReasoning
+      ? pending.reasoning.trim()
+      : (targetAgentKey === priorRecord?.agentId && priorRecord?.reasoning !== undefined ? priorRecord.reasoning : baseSpec.reasoning),
+  }
+  const prevAgentId = priorRecord?.agentId || ''
+  const isCrossEngine = Boolean(prevAgentId && prevAgentId !== targetAgentKey)
+  const isModelOrReasoningSwitch = Boolean(
+    pending && (
+      isCrossEngine
+      || (effectiveSpec.model || '') !== (priorRecord?.model || '')
+      || (effectiveSpec.reasoning || '') !== (priorRecord?.reasoning || '')
+    ),
+  )
+  const targetEngineState = priorRecord?.remoteSessions?.[targetAgentKey]
+    || (targetAgentKey === prevAgentId && priorRecord?.remoteSessionId
+      ? { remoteSessionId: priorRecord.remoteSessionId, lastBridgeSeq: priorRecord.lastBridgeSeq ?? 0 }
+      : null)
+  const nextGeneration = Number(priorRecord?.generation ?? 1) + (pending ? 1 : 0)
+  return {
+    pending,
+    targetAgentKey,
+    effectiveSpec,
+    prevAgentId,
+    isCrossEngine,
+    isModelOrReasoningSwitch,
+    targetEngineState,
+    nextGeneration,
+  }
+}
+
+function isReadOnlyPermissionRequest(params) {
+  const title = String(params?.toolCall?.title ?? params?.toolCall?.kind ?? '').toLowerCase()
+  const kind = String(params?.toolCall?.kind ?? '').toLowerCase()
+  return kind === 'read' || kind === 'search' || kind === 'fetch' || kind === 'think'
+    || /^(?:read|list|glob|grep|search|inspect|view|get_|find)/.test(title)
+}
+
 async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName, options = {}) {
-  const resolvedCommand = resolveExecutable(spec.command)
-  if (!resolvedCommand) {
-    throw new Error(`找不到可执行命令 "${spec.command}"，请在「ACP 委派」设置页检查路径或安装对应 CLI。`)
-  }
-
-  if (options.resumeChildId && spec.allowResume === false) {
-    throw new Error(`ACP agent "${spec.name}" (${agentKey}) has same-session continuation disabled (allowResume=false); omit resumeChildId to start an independent clean-slate subagent session.`)
-  }
-
   const priorRecord = options.resumeChildId ? lookupContinuationEntry(options.resumeChildId) : null
   if (options.resumeChildId && !priorRecord) {
     throw new Error(`未找到可续派的子会话记录 "${options.resumeChildId}"。请去掉 resumeChildId 发起新委派。`)
   }
-  if (priorRecord && priorRecord.agentId && priorRecord.agentId !== agentKey) {
-    throw new Error(`子会话 "${options.resumeChildId}" 属于 "${priorRecord.agentId}"，不能跨智能体用 "${agentKey}" 续派。`)
+
+  const routePlan = planSessionRouteSwitch(priorRecord, agentKey, spec, options.agentsMap || null)
+  const activeAgentKey = routePlan.targetAgentKey
+  const activeSpec = routePlan.effectiveSpec
+
+  const resolvedCommand = resolveExecutable(activeSpec.command)
+  if (!resolvedCommand) {
+    throw new Error(`找不到可执行命令 "${activeSpec.command}"，请在「ACP 委派」设置页检查路径或安装对应 CLI。`)
+  }
+
+  if (options.resumeChildId && activeSpec.allowResume === false && !priorRecord?.standalone) {
+    throw new Error(`ACP agent "${activeSpec.name}" (${activeAgentKey}) has same-session continuation disabled (allowResume=false); omit resumeChildId to start an independent clean-slate subagent session.`)
+  }
+  if (priorRecord && priorRecord.agentId && priorRecord.agentId !== activeAgentKey && !routePlan.pending) {
+    throw new Error(`子会话 "${options.resumeChildId}" 属于 "${priorRecord.agentId}"，请先通过路由切换再跨引擎续派。`)
   }
 
   const targetChildId = priorRecord ? priorRecord.childId : `session-acp-${randomUUID()}`
@@ -3547,19 +4170,22 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
   const parentSession = parentAgentOrNull?.session
     ?? (priorRecord?.parentSessionId ? ctx.sessions.get?.(priorRecord.parentSessionId) : undefined)
   const parentSessionId = parentSession?.id ?? priorRecord?.parentSessionId ?? ''
-  const cwd = options.cwd ?? spec.cwd ?? priorRecord?.cwd ?? parentSession?.header?.cwd ?? process.cwd()
-  const notifyParent = options.notifyParent !== false
+  const isStandalone = Boolean(priorRecord?.standalone || options.standalone)
+  const cwd = options.cwd ?? activeSpec.cwd ?? priorRecord?.cwd ?? parentSession?.header?.cwd ?? process.cwd()
+  const notifyParent = !isStandalone && options.notifyParent !== false
 
   const acquired = await acquireChildSession(
     ctx,
     targetChildId,
     Boolean(priorRecord),
-    {
-      cwd,
-      ...(parentSessionId ? { parentSession: parentSessionId } : {}),
-      origin: 'subagent',
-      delegationDepth: (parentSession?.header?.delegationDepth ?? 0) + 1,
-    },
+    isStandalone
+      ? { cwd }
+      : {
+        cwd,
+        ...(parentSessionId ? { parentSession: parentSessionId } : {}),
+        origin: 'subagent',
+        delegationDepth: (parentSession?.header?.delegationDepth ?? 0) + 1,
+      },
     Number(priorRecord?.turn ?? 0),
   )
 
@@ -3567,14 +4193,25 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
   const childId = childSession.id
   const persistence = acquired.persistence
   const turnNo = acquired.turnNo
-  const badgeLabel = `${spec.name} · ${agentKey}`
-  const family = inferClientFamily(agentKey, spec)
-  const catalogCurrent = lookupCachedCatalogCurrent(resolvedCommand, spec)
-  const effectiveModel = extractEffectiveModelHint(family, spec.model, catalogCurrent)
-  let lastContextWindow = resolveAgentContextWindow(family, spec.model, catalogCurrent)
+  const runGeneration = routePlan.nextGeneration
+  const badgeLabel = `${activeSpec.name} · ${activeAgentKey}`
+  const family = inferClientFamily(activeAgentKey, activeSpec)
+  const catalogCurrent = lookupCachedCatalogCurrent(resolvedCommand, activeSpec)
+  const effectiveModel = extractEffectiveModelHint(family, activeSpec.model, catalogCurrent)
+  let lastContextWindow = resolveAgentContextWindow(family, activeSpec.model, catalogCurrent)
   let pendingContextWindow = 0
 
-  if (acquired.isNewSession) {
+  // Capture historical ContextBridge BEFORE appending the new user message
+  const priorSeqBeforeTurn = sessionLatestSeq(childSession)
+  const targetSavedSession = routePlan.targetEngineState
+  const incrementalFromSeq = targetSavedSession?.remoteSessionId
+    ? Number(targetSavedSession.lastBridgeSeq ?? -1)
+    : -1
+  const crossEngineBridge = (routePlan.isCrossEngine && turnNo > 1)
+    ? buildContextBridge(childSession, incrementalFromSeq, 20_000, priorSeqBeforeTurn)
+    : null
+
+  if (acquired.isNewSession && !isStandalone) {
     safeAppendEvent(childSession, 'subagent/descriptor', {
       version: 3,
       mode: 'one-shot',
@@ -3588,7 +4225,8 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
   }
   childSession.append('step/start', { turn: turnNo, step: 1 })
 
-  const finalPromptText = composeTaskPrompt(spec, rawTask, Boolean(priorRecord))
+  const basePromptText = composeTaskPrompt(activeSpec, rawTask, Boolean(priorRecord && turnNo > 1 && !routePlan.isCrossEngine))
+  let finalPromptText = basePromptText
   childSession.append('user/message', {
     id: makeId('acp-task'),
     role: 'user',
@@ -3596,7 +4234,15 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
     source: { kind: 'user' },
   }, { surfaceOp: 'append' })
 
-  if (acquired.isNewSession && parentSession) {
+  let autoTitle = priorRecord?.title || ''
+  if (isStandalone && turnNo === 1 && !autoTitle) {
+    autoTitle = applySessionAutoTitle(ctx, childSession, rawTask, `${activeSpec.name} 会话`)
+  }
+  // Flush the opening turn events right away so newly created standalone sessions are
+  // immediately visible to DSH's session list and projections without timed focus-stealing retries.
+  try { await ctx.sessions?.flush?.(childSession) } catch {}
+
+  if (acquired.isNewSession && parentSession && !isStandalone) {
     safeAppendEvent(parentSession, 'subagent/catalog', {
       version: 0,
       childId,
@@ -3608,14 +4254,14 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
 
   let remoteSessionId
   let consumedSqliteRowIds = null
-  const preseedReasoning = Boolean(spec.reasoning) || /thinking|:v:thinking|reasoner/i.test(`${effectiveModel} ${spec.model ?? ''}`)
+  const preseedReasoning = Boolean(activeSpec.reasoning) || /thinking|:v:thinking|reasoner/i.test(`${effectiveModel} ${activeSpec.model ?? ''}`)
   const stream = new AcpMirrorStream(
     ctx,
     childSession,
-    effectiveModel || spec.name,
+    effectiveModel || activeSpec.name,
     turnNo,
     {
-      provider: agentKey,
+      provider: activeAgentKey,
       sawReasoning: preseedReasoning,
       resolveStepUsage: () => consumeNewSqliteStepUsage(family, remoteSessionId, consumedSqliteRowIds),
     },
@@ -3634,6 +4280,7 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
     completedTools: new Set(),
     toolResultSeen: false,
     deferredChunks: [],
+    generation: runGeneration,
   }
 
   const flushPendingContextWindow = () => {
@@ -3712,207 +4359,491 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
   const startedAt = Date.now()
   let resolveCancelGate
   const cancelGate = new Promise((resolvePromise) => { resolveCancelGate = resolvePromise })
+  let forceKillTimer = null
 
   const cancelRun = (reason = 'user-cancelled') => {
     if (state.finished || state.cancelled) return false
     state.cancelled = true
     state.cancelReason = reason
+    resolvePendingPermission(childId, { outcome: 'cancelled' })
     if (agent && remoteSessionId) {
       try {
         void agent.notify(methods.agent.session.cancel, { sessionId: remoteSessionId }).catch(() => {})
       } catch {}
     }
-    const forceTimer = setTimeout(() => {
+    if (forceKillTimer) clearTimeout(forceKillTimer)
+    forceKillTimer = setTimeout(() => {
+      forceKillTimer = null
+      // Guard against killing a later turn that already reused this childId: only act
+      // while this exact generation is still the live run and nothing has finished yet.
+      const liveRun = activeRuns.get(childId)
+      if (state.finished || !liveRun || liveRun.generation !== runGeneration) return
+      state.forceKilled = true
       resolveCancelGate?.({ stopReason: 'cancelled' })
-      terminateChildProcess(child)
-    }, 450)
-    forceTimer.unref?.()
+      void hibernateWarmSession(childId, 'cancel-force-kill')
+    }, 650)
+    forceKillTimer.unref?.()
     return true
+  }
+
+  const clearForceKillTimer = () => {
+    if (forceKillTimer) {
+      clearTimeout(forceKillTimer)
+      forceKillTimer = null
+    }
   }
 
   activeRuns.set(childId, {
     childId,
     parentSessionId,
-    agentId: agentKey,
-    label: spec.name,
-    model: spec.model || effectiveModel || '',
+    agentId: activeAgentKey,
+    label: activeSpec.name,
+    model: activeSpec.model || effectiveModel || '',
+    reasoning: activeSpec.reasoning || '',
     round: turnNo,
     startedAt,
+    generation: runGeneration,
+    status: 'working',
     cancel: cancelRun,
   })
+  emitHubEvent('session', { childId, phase: 'started' })
+
+  // Clear unseen badges when starting a new turn
+  if (priorRecord?.unseenDone || priorRecord?.unseenError) {
+    recordContinuationEntry(childId, { unseenDone: false, unseenError: false })
+  }
+
+  // Pre-turn checkpoint (T3-style hidden git ref, temp index => zero branch pollution)
+  const preCheckpoint = captureGitCheckpoint(cwd, childId, turnNo, 'pre')
+  if (!preCheckpoint) {
+    const diag = lastCheckpointDiagnostic()
+    if (diag) recordContinuationEntry(childId, { checkpointDiagnostic: diag })
+    if (!resolveGitBinary(cwd)) noteGitUnavailable(ctx, cwd)
+  }
+  if (preCheckpoint) {
+    recordContinuationEntry(childId, {
+      checkpointDiagnostic: null,
+      checkpoints: [
+        ...((priorRecord?.checkpoints ?? []).filter(c => !(c.turn === turnNo && c.stage === 'pre'))),
+        preCheckpoint,
+      ].slice(-16),
+    })
+  }
+
+  const handleTurnUpdate = (update) => {
+    const currentRun = activeRuns.get(childId)
+    if (!update || typeof update !== 'object' || state.finished || state.replaying || (currentRun && currentRun.generation !== runGeneration)) {
+      return Promise.resolve()
+    }
+    const nestedParentId = update._meta?.zcode?.parentToolUseId
+    if (nestedParentId !== undefined && nestedParentId !== null && String(nestedParentId).trim() !== '') {
+      return Promise.resolve()
+    }
+    updateChain = updateChain.then(() => {
+      const liveRun = activeRuns.get(childId)
+      if (state.finished || state.replaying || (liveRun && liveRun.generation !== runGeneration)) return
+      try {
+        switch (update.sessionUpdate) {
+          case 'agent_message_chunk': {
+            const chunk = extractAcpChunkText(update.content)
+            handleStreamChunk({ type: 'text', text: chunk, trackAsAnswer: true })
+            break
+          }
+          case 'agent_thought_chunk': {
+            const chunk = extractAcpChunkText(update.content)
+            handleStreamChunk({ type: 'reasoning', text: chunk, trackAsAnswer: false })
+            break
+          }
+          case 'tool_call':
+          case 'tool_call_update': {
+            const rawCallId = String(update.toolCallId || '')
+            if (rawCallId !== '' && state.completedTools.has(rawCallId)) break
+            if (!coordinator.hasTool(rawCallId) && coordinator.idleInStep() && state.toolResultSeen) {
+              advanceToNextStep()
+            }
+            const merged = reducer.apply(update)
+            const terminal = merged.status === 'completed' || merged.status === 'failed' || merged.status === 'cancelled'
+            coordinator.onToolUpdate(merged, terminal)
+            if (terminal) {
+              state.completedTools.add(merged.toolCallId)
+            }
+            break
+          }
+          case 'usage_update': {
+            state.contextUsage = update
+            if (typeof update.size === 'number' && Number.isSafeInteger(update.size) && update.size > 0 && update.size !== lastContextWindow) {
+              if (!stream.attempt) {
+                lastContextWindow = update.size
+                pendingContextWindow = 0
+                safeAppendEvent(childSession, 'request/context', { contextWindow: update.size }, undefined, ctx)
+              } else {
+                pendingContextWindow = update.size
+              }
+            }
+            break
+          }
+          case 'plan': {
+            const lines = (Array.isArray(update.entries) ? update.entries : [])
+              .map(entry => `${entry.status ? `[${entry.status}] ` : ''}${entry.content ?? ''}`)
+              .filter(Boolean)
+              .join('\n')
+            if (lines) {
+              handleStreamChunk({ type: 'text', text: `计划更新：\n${lines}`, trackAsAnswer: false })
+            }
+            break
+          }
+          default:
+            break
+        }
+      } catch (updateErr) {
+        ctx.logger?.warn?.(`acp-hub: session/update error in ${childId}: ${String(updateErr?.message ?? updateErr)}`)
+      }
+    })
+    return updateChain
+  }
+
+  const handleTurnPermission = (params) => {
+    if (state.cancelled || state.finished) {
+      return Promise.resolve({ outcome: { outcome: 'cancelled' } })
+    }
+    const optionsList = Array.isArray(params?.options) ? params.options : []
+    const allow = optionsList.find(option => option.kind === 'allow_once' || option.kind === 'allow_always')
+    const reject = optionsList.find(option => option.kind === 'reject_once' || option.kind === 'reject_always')
+    if (activeSpec.permission === 'allow') {
+      if (allow) return Promise.resolve({ outcome: { outcome: 'selected', optionId: allow.optionId } })
+      return Promise.resolve({ outcome: { outcome: 'cancelled' } })
+    }
+    if (activeSpec.permission === 'ask-write') {
+      if (isReadOnlyPermissionRequest(params) && allow) {
+        return Promise.resolve({ outcome: { outcome: 'selected', optionId: allow.optionId } })
+      }
+      // Enter Herdr `blocked` state and wait for user approval in UI
+      return new Promise((resolvePerm) => {
+        const liveRun = activeRuns.get(childId)
+        if (liveRun) liveRun.status = 'blocked'
+        const toolTitle = String(params?.toolCall?.title ?? params?.toolCall?.name ?? '需要权限的操作')
+        const toolKind = String(params?.toolCall?.kind ?? 'other')
+        const requestId = makeId('acp-perm')
+        const callId = typeof params?.toolCall?.toolCallId === 'string' && params.toolCall.toolCallId
+          ? params.toolCall.toolCallId
+          : undefined
+        // Mirror the wait into DSH's native audit trail (`approval/asked` + `approval/decided`).
+        let auditClosed = false
+        safeAppendEvent(childSession, 'approval/asked', {
+          id: requestId,
+          toolName: toolTitle,
+          ...(callId ? { callId } : {}),
+          reason: `ACP ${activeSpec.name} (${toolKind})`,
+        }, undefined, ctx)
+        const settlePermission = (payload) => {
+          if (!auditClosed && !state.finished) {
+            auditClosed = true
+            let auditOutcome = 'cancelled'
+            const chosenId = payload?.outcome?.outcome === 'selected' ? payload?.outcome?.optionId : ''
+            if (chosenId) {
+              const matchedOpt = optionsList.find(o => String(o.optionId ?? '') === String(chosenId))
+              auditOutcome = matchedOpt && /^allow/i.test(String(matchedOpt.kind ?? '')) ? 'allowed-once' : 'rejected'
+            }
+            safeAppendEvent(childSession, 'approval/decided', { id: requestId, outcome: auditOutcome }, undefined, ctx)
+          }
+          resolvePerm(payload)
+        }
+        const bucket = pendingPermissionEntries(childId)
+        const timer = setTimeout(() => {
+          // Only retire this exact request; a newer parallel request must survive.
+          const liveBucket = pendingPermissions.get(childId)
+          if (liveBucket) {
+            liveBucket.delete(requestId)
+            if (liveBucket.size === 0) pendingPermissions.delete(childId)
+          }
+          const runAfter = activeRuns.get(childId)
+          if (runAfter && runAfter.status === 'blocked' && !hasPendingPermission(childId)) {
+            runAfter.status = 'working'
+          }
+          emitHubEvent('permission', { childId, requestId, action: 'timeout' })
+          if (reject) settlePermission({ outcome: { outcome: 'selected', optionId: reject.optionId } })
+          else settlePermission({ outcome: { outcome: 'cancelled' } })
+        }, PERMISSION_WAIT_TIMEOUT_MS)
+        timer.unref?.()
+        bucket.set(requestId, {
+          requestId,
+          childId,
+          agentId: activeAgentKey,
+          toolTitle,
+          toolKind,
+          options: optionsList.map(o => ({
+            optionId: String(o.optionId ?? ''),
+            name: String(o.name ?? o.kind ?? o.optionId ?? ''),
+            kind: String(o.kind ?? ''),
+          })),
+          createdAt: Date.now(),
+          timer,
+          resolve: settlePermission,
+        })
+        emitHubEvent('permission', { childId, requestId, action: 'asked' })
+      })
+    }
+    if (reject) return Promise.resolve({ outcome: { outcome: 'selected', optionId: reject.optionId } })
+    return Promise.resolve({ outcome: { outcome: 'cancelled' } })
+  }
+
+  let warmEntry = null
+  let reusedWarm = false
+  let keepWarm = false
+  const commandKey = `${resolvedCommand}\u0000${(activeSpec.args ?? []).join('\u0000')}\u0000${JSON.stringify(activeSpec.env ?? {})}`
 
   try {
-    child = ctx.subprocess.spawn({
-      argv: [resolvedCommand, ...spec.args],
-      cwd,
-      env: buildRichEnv(spec.env),
-      stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' },
-      graceMs: 3000,
-    })
-    if (!child.stdin || !child.stdout) throw new Error('ACP child did not expose stdio')
+    if (routePlan.isCrossEngine && warmSessions.has(childId)) {
+      await hibernateWarmSession(childId, 'cross-engine-switch')
+    }
+    const existingWarm = warmSessions.get(childId)
+    if (
+      existingWarm
+      && !existingWarm.disposed
+      && existingWarm.agentId === activeAgentKey
+      && existingWarm.commandKey === commandKey
+      && existingWarm.cwd === cwd
+      && existingWarm.remoteSessionId
+    ) {
+      clearWarmSessionIdleTimer(existingWarm)
+      warmEntry = existingWarm
+      child = existingWarm.child
+      agent = existingWarm.agent
+      remoteSessionId = existingWarm.remoteSessionId
+      resumed = true
+      reusedWarm = true
+      warmEntry.activeTurnContext = {
+        onUpdate: handleTurnUpdate,
+        onPermission: handleTurnPermission,
+      }
+    } else {
+      if (existingWarm) {
+        await hibernateWarmSession(childId, 'recreate-warm-session')
+      }
+      if (activeAgentKey === 'dsh-acp') {
+        try { syncDesktopModelsToAcpProfile() } catch {}
+      }
+      child = ctx.subprocess.spawn({
+        argv: [resolvedCommand, ...activeSpec.args],
+        cwd,
+        env: buildRichEnv(activeSpec.env),
+        stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' },
+        graceMs: 3000,
+      })
+      if (!child.stdin || !child.stdout) throw new Error('ACP child did not expose stdio')
 
-    const app = createAcpClientApp({ name: 'dsh-acp-hub' })
-      .onNotification(methods.client.session.update, ({ params }) => {
-        const update = params?.update
-        if (!update || typeof update !== 'object' || state.finished || state.replaying) {
-          return Promise.resolve()
-        }
-        // ZCode ACP forwards nested subagent updates with _meta.zcode.parentToolUseId;
-        // drop them here so internal ZCode subagent chatter never pollutes this session or final notice.
-        const nestedParentId = update._meta?.zcode?.parentToolUseId
-        if (nestedParentId !== undefined && nestedParentId !== null && String(nestedParentId).trim() !== '') {
-          return Promise.resolve()
-        }
-        updateChain = updateChain.then(() => {
-          if (state.finished || state.replaying) return
-          try {
-            switch (update.sessionUpdate) {
-              case 'agent_message_chunk': {
-                const chunk = extractAcpChunkText(update.content)
-                handleStreamChunk({ type: 'text', text: chunk, trackAsAnswer: true })
-                break
-              }
-              case 'agent_thought_chunk': {
-                const chunk = extractAcpChunkText(update.content)
-                handleStreamChunk({ type: 'reasoning', text: chunk, trackAsAnswer: false })
-                break
-              }
-              case 'tool_call':
-              case 'tool_call_update': {
-                const rawCallId = String(update.toolCallId || '')
-                if (rawCallId !== '' && state.completedTools.has(rawCallId)) break
-                if (!coordinator.hasTool(rawCallId) && coordinator.idleInStep() && state.toolResultSeen) {
-                  advanceToNextStep()
-                }
-                const merged = reducer.apply(update)
-                const terminal = merged.status === 'completed' || merged.status === 'failed' || merged.status === 'cancelled'
-                coordinator.onToolUpdate(merged, terminal)
-                if (terminal) {
-                  state.completedTools.add(merged.toolCallId)
-                }
-                break
-              }
-              case 'usage_update': {
-                state.contextUsage = update
-                if (typeof update.size === 'number' && Number.isSafeInteger(update.size) && update.size > 0 && update.size !== lastContextWindow) {
-                  if (!stream.attempt) {
-                    lastContextWindow = update.size
-                    pendingContextWindow = 0
-                    safeAppendEvent(childSession, 'request/context', { contextWindow: update.size }, undefined, ctx)
-                  } else {
-                    pendingContextWindow = update.size
-                  }
-                }
-                break
-              }
-              case 'plan': {
-                const lines = (Array.isArray(update.entries) ? update.entries : [])
-                  .map(entry => `${entry.status ? `[${entry.status}] ` : ''}${entry.content ?? ''}`)
-                  .filter(Boolean)
-                  .join('\n')
-                if (lines) {
-                  handleStreamChunk({ type: 'text', text: `计划更新：\n${lines}`, trackAsAnswer: false })
-                }
-                break
-              }
-              default:
-                break
-            }
-          } catch (updateErr) {
-            ctx.logger?.warn?.(`acp-hub: session/update error in ${childId}: ${String(updateErr?.message ?? updateErr)}`)
-          }
+      warmEntry = {
+        childId,
+        agentId: activeAgentKey,
+        commandKey,
+        cwd,
+        child,
+        agent: null,
+        caps: {},
+        canResume: false,
+        canLoad: false,
+        remoteSessionId: '',
+        sessionConfigOptions: [],
+        lastActiveAt: Date.now(),
+        idleTimer: null,
+        disposed: false,
+        activeTurnContext: {
+          onUpdate: handleTurnUpdate,
+          onPermission: handleTurnPermission,
+        },
+      }
+
+      const app = createAcpClientApp({ name: 'dsh-acp-hub' })
+        .onNotification(methods.client.session.update, ({ params }) => {
+          const fn = warmEntry?.activeTurnContext?.onUpdate
+          return typeof fn === 'function' ? fn(params?.update) : Promise.resolve()
         })
-        return updateChain
-      })
-      .onRequest(methods.client.session.requestPermission, ({ params }) => {
-        if (state.cancelled) {
-          return Promise.resolve({ outcome: { outcome: 'cancelled' } })
-        }
-        if (spec.permission === 'allow') {
-          const allow = params.options?.find(option => option.kind === 'allow_once' || option.kind === 'allow_always')
-          if (allow) return Promise.resolve({ outcome: { outcome: 'selected', optionId: allow.optionId } })
-        }
-        return Promise.resolve({ outcome: { outcome: 'cancelled' } })
-      })
+        .onRequest(methods.client.session.requestPermission, ({ params }) => {
+          const fn = warmEntry?.activeTurnContext?.onPermission
+          return typeof fn === 'function' ? fn(params) : Promise.resolve({ outcome: { outcome: 'cancelled' } })
+        })
 
-    const connection = app.connect(ndJsonStream(
-      Writable.toWeb(child.stdin),
-      Readable.toWeb(child.stdout),
-    ))
-    agent = connection.agent
+      const connection = app.connect(ndJsonStream(
+        Writable.toWeb(child.stdin),
+        Readable.toWeb(child.stdout),
+      ))
+      agent = connection.agent
+      warmEntry.agent = agent
 
-    const initResp = await withTimeout(
-      agent.request(methods.agent.initialize, { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} }),
-      15_000,
-      () => terminateChildProcess(child),
-    )
-    const caps = initResp?.agentCapabilities ?? {}
-    const canResume = caps?.sessionCapabilities?.resume !== undefined && caps?.sessionCapabilities?.resume !== null
-    const canLoad = caps?.loadSession === true
-    const mcpServers = buildSessionMcpServers(spec, caps, ctx)
+      const initResp = await withTimeout(
+        agent.request(methods.agent.initialize, { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} }),
+        15_000,
+        () => terminateChildProcess(child),
+      )
+      const caps = initResp?.agentCapabilities ?? {}
+      const canResume = caps?.sessionCapabilities?.resume !== undefined && caps?.sessionCapabilities?.resume !== null
+      const canLoad = caps?.loadSession === true
+      const mcpServers = buildSessionMcpServers(activeSpec, caps, ctx)
+      warmEntry.caps = caps
+      warmEntry.canResume = canResume
+      warmEntry.canLoad = canLoad
 
-    if (priorRecord?.remoteSessionId && (canResume || canLoad)) {
-      try {
-        if (canResume) {
-          const resumedResp = await withTimeout(
-            agent.request(methods.agent.session.resume, {
-              sessionId: priorRecord.remoteSessionId,
-              cwd,
-              mcpServers,
-            }),
-            20_000,
-          )
-          remoteSessionId = resumedResp?.sessionId ?? priorRecord.remoteSessionId
-          resumed = true
-        } else {
-          state.replaying = true
-          try {
-            const loadedResp = await withTimeout(
-              agent.request(methods.agent.session.load, {
-                sessionId: priorRecord.remoteSessionId,
+      let sessionConfigOptions = []
+      const candidateRemoteId = targetSavedSession?.remoteSessionId || ''
+
+      if (candidateRemoteId && (canResume || canLoad)) {
+        try {
+          if (canResume) {
+            const resumedResp = await withTimeout(
+              agent.request(methods.agent.session.resume, {
+                sessionId: candidateRemoteId,
                 cwd,
                 mcpServers,
               }),
-              25_000,
+              20_000,
             )
-            remoteSessionId = loadedResp?.sessionId ?? priorRecord.remoteSessionId
+            remoteSessionId = resumedResp?.sessionId ?? candidateRemoteId
+            if (Array.isArray(resumedResp?.configOptions)) sessionConfigOptions = resumedResp.configOptions
             resumed = true
-          } finally {
-            state.replaying = false
+          } else {
+            state.replaying = true
+            try {
+              const loadedResp = await withTimeout(
+                agent.request(methods.agent.session.load, {
+                  sessionId: candidateRemoteId,
+                  cwd,
+                  mcpServers,
+                }),
+                25_000,
+              )
+              remoteSessionId = loadedResp?.sessionId ?? candidateRemoteId
+              if (Array.isArray(loadedResp?.configOptions)) sessionConfigOptions = loadedResp.configOptions
+              resumed = true
+            } finally {
+              state.replaying = false
+            }
           }
+        } catch (resumeErr) {
+          state.replaying = false
+          ctx.logger?.warn?.(`acp-hub: resume ${candidateRemoteId} failed, starting fresh: ${String(resumeErr?.message ?? resumeErr)}`)
         }
-      } catch (resumeErr) {
-        state.replaying = false
-        ctx.logger?.warn?.(`acp-hub: resume ${priorRecord.remoteSessionId} failed, starting fresh: ${String(resumeErr?.message ?? resumeErr)}`)
+      }
+
+      if (!remoteSessionId) {
+        const created = await withTimeout(
+          agent.request(methods.agent.session.new, { cwd, mcpServers }),
+          20_000,
+          () => terminateChildProcess(child),
+        )
+        remoteSessionId = created?.sessionId
+        if (Array.isArray(created?.configOptions)) sessionConfigOptions = created.configOptions
+        if (priorRecord && candidateRemoteId && !resumed && !routePlan.isCrossEngine) {
+          stream.append('reasoning', `[提示] 远端会话恢复不可用，已自动建立新远端会话并注入上下文交接摘要。\n`)
+        }
+      }
+
+      if (typeof remoteSessionId !== 'string' || !remoteSessionId) {
+        throw new Error('ACP 智能体未返回有效 sessionId')
+      }
+
+      warmEntry.remoteSessionId = remoteSessionId
+      warmEntry.sessionConfigOptions = sessionConfigOptions
+      warmSessions.set(childId, warmEntry)
+
+      if (child?.done && typeof child.done.then === 'function') {
+        child.done.then(() => {
+          warmEntry.disposed = true
+          clearWarmSessionIdleTimer(warmEntry)
+          if (warmSessions.get(childId) === warmEntry) {
+            warmSessions.delete(childId)
+          }
+        }, () => {
+          warmEntry.disposed = true
+          clearWarmSessionIdleTimer(warmEntry)
+          if (warmSessions.get(childId) === warmEntry) {
+            warmSessions.delete(childId)
+          }
+        })
       }
     }
 
-    if (!remoteSessionId) {
-      const created = await withTimeout(
-        agent.request(methods.agent.session.new, { cwd, mcpServers }),
-        20_000,
-        () => terminateChildProcess(child),
-      )
-      remoteSessionId = created?.sessionId
-      if (priorRecord && !resumed) {
-        stream.append('reasoning', `[提示] 远端会话恢复不可用，已自动建立新远端会话并在当前子会话中继续记录。\n`)
-      }
-    }
-
-    if (typeof remoteSessionId !== 'string' || !remoteSessionId) {
-      throw new Error('ACP 智能体未返回有效 sessionId')
-    }
+    const caps = warmEntry.caps ?? {}
+    const canResume = Boolean(warmEntry.canResume)
+    const canLoad = Boolean(warmEntry.canLoad)
+    const sessionConfigOptions = warmEntry.sessionConfigOptions ?? []
 
     if (state.cancelled) throw new Error('ACP run cancelled before selection')
-    await applyAcpSelection(ctx, agent, remoteSessionId, spec)
+    const appliedSelection = await applyAcpSelection(ctx, agent, remoteSessionId, activeSpec, sessionConfigOptions)
+    if (Array.isArray(appliedSelection.configOptions) && appliedSelection.configOptions.length > 0) {
+      warmEntry.sessionConfigOptions = appliedSelection.configOptions
+    }
     if (state.cancelled) throw new Error('ACP run cancelled before prompt dispatch')
+
+    const resolvedAppliedModel = appliedSelection.effectiveModel || activeSpec.model || effectiveModel || ''
+    const resolvedAppliedReasoning = appliedSelection.effectiveReasoning || ''
+    stream.model = resolvedAppliedModel || activeSpec.name
+    const liveEntry = activeRuns.get(childId)
+    if (liveEntry) {
+      liveEntry.model = resolvedAppliedModel
+      liveEntry.reasoning = resolvedAppliedReasoning
+    }
+
+    // Build / attach ContextBridge when switching engines, handing off from a DSH main session,
+    // OR when same-engine resume fell back to a fresh session
+    let bridgeUsed = null
+    let bridgeFromLabel = priorRecord?.agentId || ''
+    if (options.initialBridge?.hasContent) {
+      bridgeUsed = options.initialBridge
+      bridgeFromLabel = options.initialBridgeFrom || 'dsh-main'
+      stream.append(
+        'reasoning',
+        `[已接收 DSH 会话上下文移交：${bridgeFromLabel} → ${activeSpec.name}${resolvedAppliedModel ? ` (${resolvedAppliedModel})` : ''}]\n`,
+      )
+    } else if (routePlan.isCrossEngine && turnNo > 1) {
+      // If resume succeeded on target engine, use incremental bridge; if fresh session on target engine, bridge from seq -1 up to priorSeqBeforeTurn
+      bridgeUsed = resumed
+        ? crossEngineBridge
+        : buildContextBridge(childSession, -1, 20_000, priorSeqBeforeTurn)
+      const prevLabel = priorRecord?.label || routePlan.prevAgentId || '原引擎'
+      stream.append(
+        'reasoning',
+        `[已切换引擎：${prevLabel} → ${activeSpec.name}${resolvedAppliedModel ? ` (${resolvedAppliedModel})` : ''}${resumed ? ' · 增量接续' : ' · 已携带上下文交接'}]\n`,
+      )
+    } else if (!resumed && turnNo > 1 && priorRecord && !routePlan.isCrossEngine) {
+      bridgeUsed = buildContextBridge(childSession, -1, 20_000, priorSeqBeforeTurn)
+    } else if (routePlan.isModelOrReasoningSwitch && !routePlan.isCrossEngine) {
+      stream.append(
+        'reasoning',
+        `[已热切换模型：${resolvedAppliedModel || activeSpec.name}${resolvedAppliedReasoning ? ` · ${resolvedAppliedReasoning}` : ''}]\n`,
+      )
+    }
+
+    if (bridgeUsed?.hasContent) {
+      const prefix = formatContextBridgePrefix(bridgeUsed.bridge, {
+        fromEngine: bridgeFromLabel,
+        toEngine: activeAgentKey,
+        cwd,
+      })
+      finalPromptText = `${prefix}\n\nACP_HUB_CURRENT_USER_MESSAGE_BEGIN\n${basePromptText}\nACP_HUB_CURRENT_USER_MESSAGE_END`
+    }
+
+    const updatedRemoteSessions = {
+      ...(priorRecord?.remoteSessions && typeof priorRecord.remoteSessions === 'object' ? priorRecord.remoteSessions : {}),
+      [activeAgentKey]: {
+        remoteSessionId,
+        lastBridgeSeq: priorSeqBeforeTurn,
+        model: resolvedAppliedModel,
+        reasoning: resolvedAppliedReasoning,
+      },
+    }
 
     recordContinuationEntry(childId, {
       remoteSessionId,
+      remoteSessions: updatedRemoteSessions,
       parentSessionId,
-      agentId: agentKey,
-      label: spec.name,
-      model: spec.model || effectiveModel || '',
+      agentId: activeAgentKey,
+      label: activeSpec.name,
+      ...(autoTitle ? { title: autoTitle } : {}),
+      model: resolvedAppliedModel,
+      reasoning: resolvedAppliedReasoning,
+      pendingSwitch: null,
+      generation: runGeneration,
+      standalone: isStandalone,
       cwd,
       canResume: canResume || canLoad,
       turn: turnNo,
@@ -3936,6 +4867,14 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
       return null
     }
 
+    // T3-style terminal settlement: unexpected child exit must never hang the active prompt race
+    const childExitGate = child?.done && typeof child.done.then === 'function'
+      ? child.done.then(
+        (outcome) => Promise.reject(new Error(`ACP process exited unexpectedly (code=${outcome?.exitCode ?? 'null'}, signal=${outcome?.signal ?? 'null'})`)),
+        (err) => Promise.reject(err),
+      )
+      : new Promise(() => {})
+
     void (async () => {
       try {
         const result = await Promise.race([
@@ -3944,6 +4883,7 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
             prompt: [{ type: 'text', text: finalPromptText }],
           }),
           cancelGate,
+          childExitGate,
         ])
         await updateChain.catch(() => {})
         coordinator.flushAllIncomplete(
@@ -3983,12 +4923,101 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
           turn: turnNo,
           reason: { kind: stop === 'completed' ? 'completed' : (stop === 'aborted' ? 'aborted' : 'error') },
         })
+
+        // Advance this engine's incremental ContextBridge cursor after turn settlement
+        const settledSeq = sessionLatestSeq(childSession)
+        const latestLedger = lookupContinuationEntry(childId)
+        if (latestLedger && Number(latestLedger.generation ?? 0) === runGeneration) {
+          recordContinuationEntry(childId, {
+            remoteSessions: {
+              ...(latestLedger.remoteSessions ?? {}),
+              [activeAgentKey]: {
+                remoteSessionId,
+                lastBridgeSeq: settledSeq,
+                model: resolvedAppliedModel,
+                reasoning: resolvedAppliedReasoning,
+              },
+            },
+          })
+        }
+
+        // Detach this turn's handlers. Whether the process itself survives is decided
+        // after the stop reason is known (below): only a completed turn keeps it warm.
+        if (warmEntry && !warmEntry.disposed) {
+          warmEntry.activeTurnContext = null
+          warmEntry.sessionConfigOptions = appliedSelection.configOptions || warmEntry.sessionConfigOptions
+        }
+
+        // ---- Settlement (T3 model): the turn is settled NOW; workspace checkpoints are a
+        // side effect that commits afterwards. Late finalization must never keep the client
+        // showing provider work as active, so nothing below this point may block the turn.
+        recordContinuationEntry(childId, {
+          unseenDone: stop === 'completed',
+          unseenError: stop !== 'completed' && stop !== 'aborted',
+          lastStopReason: stop,
+          lastTurnAt: Date.now(),
+          checkpointPending: true,
+        })
+
+        // Only a fully completed turn keeps the warm process (Orca-style reuse); cancelled,
+        // refused, max-token or errored turns release it so the next turn starts clean.
+        if (stop === 'completed' && warmEntry && !warmEntry.disposed) {
+          keepWarm = true
+          armWarmSessionIdleTimer(childId)
+        } else {
+          keepWarm = false
+        }
         publishMirrorStatus(ctx, mirrorAgent, 'idle')
+
+        // Post-turn checkpoint as an outbox-style effect: readers treat the missing snapshot as
+        // `checkpointPending` until this commits, and it never affects the run's outcome.
+        void (async () => {
+          try {
+            const postCheckpoint = captureGitCheckpoint(cwd, childId, turnNo, 'post')
+            const checkpointDiff = (preCheckpoint && postCheckpoint)
+              ? summarizeGitCheckpointDiff(cwd, preCheckpoint.treeSha, postCheckpoint.treeSha, {
+                untrackedExcluded: preCheckpoint.includesUntracked === false
+                  || postCheckpoint.includesUntracked === false,
+              })
+              : null
+            const latestLedger = lookupContinuationEntry(childId)
+            const existingCheckpoints = Array.isArray(latestLedger?.checkpoints) ? latestLedger.checkpoints : []
+            const checkpointHistory = [
+              ...existingCheckpoints.filter(c => !(c.turn === turnNo && c.stage === 'post')),
+              ...(preCheckpoint && !existingCheckpoints.some(c => c.turn === turnNo && c.stage === 'pre')
+                ? [preCheckpoint]
+                : []),
+              ...(postCheckpoint ? [postCheckpoint] : []),
+            ].slice(-16)
+            const existingDiffs = (latestLedger?.checkpointDiffs && typeof latestLedger.checkpointDiffs === 'object')
+              ? latestLedger.checkpointDiffs
+              : {}
+            const nextDiffs = checkpointDiff
+              ? Object.fromEntries(
+                Object.entries({ ...existingDiffs, [String(turnNo)]: { turn: turnNo, ...checkpointDiff } })
+                  .sort(([a], [b]) => Number(a) - Number(b))
+                  .slice(-12),
+              )
+              : existingDiffs
+            recordContinuationEntry(childId, {
+              checkpoints: checkpointHistory,
+              checkpointDiffs: nextDiffs,
+              checkpointPending: false,
+              ...(checkpointDiff ? { lastCheckpointDiff: { turn: turnNo, ...checkpointDiff } } : {}),
+            })
+          } catch (effectErr) {
+            ctx.logger?.warn?.(`acp-hub: post-turn checkpoint for ${childId} failed: ${String(effectErr?.message ?? effectErr)}`)
+            recordContinuationEntry(childId, {
+              checkpointPending: false,
+              ...(lastCheckpointDiagnostic() ? { checkpointDiagnostic: lastCheckpointDiagnostic() } : {}),
+            })
+          }
+        })()
 
         const targetParent = notifyParent ? resolveParentAgent() : null
         if (targetParent) {
-          const resumeHint = spec.allowResume === false
-            ? `Continuation policy: clean-slate only (same-session continuation is disabled for ${spec.name}; omit resumeChildId on future calls).`
+          const resumeHint = activeSpec.allowResume === false
+            ? `Continuation policy: clean-slate only (same-session continuation is disabled for ${activeSpec.name}; omit resumeChildId on future calls).`
             : (canResume || canLoad)
               ? `Optional continuation (childId="${childId}"): do NOT resume by default — pass resumeChildId="${childId}" ONLY if a follow-up directly depends on this subagent's prior context/edits; omit resumeChildId to start a fresh independent subagent for unrelated tasks or unbiased review.`
               : `childId="${childId}" (external ACP agent did not advertise session resume).`
@@ -3997,14 +5026,14 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
             id: makeId('acp-notice'),
             role: 'user',
             content: text([
-              `Background ACP subagent ${spec.name} (${agentKey}, childId=${childId}, round=${turnNo}) ${stop === 'completed' ? 'finished' : `ended with ${stop}`}.`,
+              `Background ACP subagent ${activeSpec.name} (${activeAgentKey}, childId=${childId}, round=${turnNo}) ${stop === 'completed' ? 'finished' : `ended with ${stop}`}.`,
               resumeHint,
               state.stepText ? `Its closing message:\n${state.stepText.slice(0, 14000)}` : 'It left no closing message.',
             ].join('\n\n')),
             source: {
               kind: 'subagent-settled',
               form: 'notice',
-              summary: `${spec.name} R${turnNo} ${stop}`,
+              summary: `${activeSpec.name} R${turnNo} ${stop}`,
               stopReason: stop,
               senderSessionId: childId,
             },
@@ -4034,6 +5063,14 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
         childSession.append('step/end', { turn: turnNo, step: stream.step })
         flushPendingContextWindow()
         childSession.append('turn/end', { turn: turnNo, reason: { kind: stop === 'aborted' ? 'aborted' : 'error' } })
+        // A failed/aborted turn may have left the child in an unknown state: hibernate it
+        keepWarm = false
+        await hibernateWarmSession(childId, state.cancelled ? 'turn-cancelled' : 'turn-error')
+        recordContinuationEntry(childId, {
+          unseenError: stop !== 'aborted',
+          lastStopReason: stop,
+          lastTurnAt: Date.now(),
+        })
         publishMirrorStatus(ctx, mirrorAgent, 'idle')
         const targetParent = notifyParent ? resolveParentAgent() : null
         if (targetParent) {
@@ -4042,12 +5079,12 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
               id: makeId('acp-notice'),
               role: 'user',
               content: text(state.cancelled
-                ? `Background ACP subagent ${spec.name} (${agentKey}, childId=${childId}, round=${turnNo}) was cancelled.`
-                : `Background ACP subagent ${spec.name} (${agentKey}, childId=${childId}, round=${turnNo}) failed: ${String(error?.message ?? error)}`),
+                ? `Background ACP subagent ${activeSpec.name} (${activeAgentKey}, childId=${childId}, round=${turnNo}) was cancelled.`
+                : `Background ACP subagent ${activeSpec.name} (${activeAgentKey}, childId=${childId}, round=${turnNo}) failed: ${String(error?.message ?? error)}`),
               source: {
                 kind: 'subagent-settled',
                 form: 'notice',
-                summary: `${spec.name} R${turnNo} ${stop}`,
+                summary: `${activeSpec.name} R${turnNo} ${stop}`,
                 stopReason: stop,
                 senderSessionId: childId,
               },
@@ -4055,9 +5092,21 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
           } catch {}
         }
       } finally {
-        activeRuns.delete(childId)
-        terminateChildProcess(child)
+        clearForceKillTimer()
+        // Any permission approval still waiting on this turn can never be answered now:
+        // resolve it so `pendingPermissions` and its 5-minute timer never leak.
+        resolvePendingPermission(childId, { outcome: 'cancelled' })
+        if (warmEntry && !warmEntry.disposed) {
+          warmEntry.activeTurnContext = null
+        }
+        if (activeRuns.get(childId)?.generation === runGeneration) {
+          activeRuns.delete(childId)
+        }
+        emitHubEvent('session', { childId, phase: 'settled' })
         await persistence?.close?.()
+        if (!keepWarm) {
+          await hibernateWarmSession(childId, 'run-finally')
+        }
       }
     })()
 
@@ -4065,13 +5114,20 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
       name: toolName,
       childId,
       parentSessionId,
+      agentId: activeAgentKey,
+      model: resolvedAppliedModel,
+      reasoning: resolvedAppliedReasoning,
       startedAt,
       resumed,
       round: turnNo,
+      switchedEngine: routePlan.isCrossEngine,
     }
   } catch (error) {
     state.finished = true
-    activeRuns.delete(childId)
+    if (activeRuns.get(childId)?.generation === runGeneration) {
+      activeRuns.delete(childId)
+    }
+    emitHubEvent('session', { childId, phase: 'startup-error' })
     coordinator.flushAllIncomplete('ACP failed to start')
     stream.append('text', `ACP startup error: ${String(error?.message ?? error)}`)
     stream.finishAll()
@@ -4215,7 +5271,7 @@ export async function probeAcpCatalog(ctx, spec, { forceRefresh = false, targetM
     }
 
     const rawModels = Array.isArray(modelOption?.options)
-      ? modelOption.options.map(option => ({ value: String(option.value), name: String(option.name ?? option.value) }))
+      ? flattenModelConfigOptions(modelOption.options)
       : (Array.isArray(session.models?.availableModels)
         ? session.models.availableModels.map(model => ({
           value: String(model.modelId),
@@ -4376,7 +5432,7 @@ function makeActivationOutput(defaultAgentId, defaultLabel, defaultModel) {
   }
 }
 
-function registerDirectAgentTool(ctx, key, getSpec) {
+function registerDirectAgentTool(ctx, key, getSpec, agentsMap = null) {
   const initial = getSpec()
   return ctx.tools.register({
     name: key,
@@ -4404,13 +5460,15 @@ function registerDirectAgentTool(ctx, key, getSpec) {
       const resumeChildId = typeof args?.resumeChildId === 'string' && args.resumeChildId.trim()
         ? args.resumeChildId.trim()
         : undefined
-      const started = await runAcp(parent, ctx, spec, task, key, key, { cwd, resumeChildId })
+      const started = await runAcp(parent, ctx, spec, task, key, key, { cwd, resumeChildId, agentsMap })
+      const resolvedAgent = started.agentId || key
+      const resolvedSpec = (agentsMap && agentsMap.get(resolvedAgent)) || spec
       return {
         kind: 'activation',
         name: started.name,
-        agent: key,
-        label: spec.name,
-        model: spec.model ?? '',
+        agent: resolvedAgent,
+        label: resolvedSpec.name,
+        model: started.model || resolvedSpec.model || '',
         childId: started.childId,
         parentSessionId: started.parentSessionId,
         startedAt: started.startedAt,
@@ -4421,7 +5479,7 @@ function registerDirectAgentTool(ctx, key, getSpec) {
   })
 }
 
-function registerDirectAgentCommand(ctx, key, getSpec) {
+function registerDirectAgentCommand(ctx, key, getSpec, agentsMap = null) {
   if (typeof ctx.commands?.register !== 'function') return () => {}
   const initial = getSpec()
   return ctx.commands.register({
@@ -4444,10 +5502,11 @@ function registerDirectAgentCommand(ctx, key, getSpec) {
         return { kind: 'error', text: `用法：/${key} [--resume <childId>] <完整任务>` }
       }
       try {
-        const started = await runAcp(agent, ctx, spec, rest, key, key, { resumeChildId })
+        const started = await runAcp(agent, ctx, spec, rest, key, key, { resumeChildId, agentsMap })
+        const resolvedSpec = (agentsMap && agentsMap.get(started.agentId || key)) || spec
         return {
           kind: 'success',
-          text: `已启动 ${spec.name}${started.round > 1 ? ` 第 ${started.round} 轮（同会话续接）` : ''}（${started.childId}）。完成后自动通知本会话。`,
+          text: `已启动 ${resolvedSpec.name}${started.round > 1 ? ` 第 ${started.round} 轮（同会话续接）` : ''}（${started.childId}）。完成后自动通知本会话。`,
         }
       } catch (error) {
         return { kind: 'error', text: `${spec.name} 启动失败：${String(error?.message ?? error)}` }
@@ -4460,9 +5519,294 @@ function registerDirectAgentCommand(ctx, key, getSpec) {
 /* Plugin Entry (`apply`)                                                     */
 /* -------------------------------------------------------------------------- */
 
+function buildDefaultSeedAgents() {
+  const seeds = {}
+  for (const id of ['antigravity', 'dsh-acp']) {
+    const tpl = PRESET_TEMPLATES.find(p => p.id === id)
+    if (!tpl) continue
+    let resolved = null
+    for (const cand of tpl.candidates) {
+      const hit = resolveExecutable(cand)
+      if (hit) {
+        resolved = hit
+        break
+      }
+    }
+    if (!resolved) continue
+    seeds[id] = {
+      name: tpl.name,
+      enabled: true,
+      autoLaunch: true,
+      allowResume: true,
+      command: id === 'antigravity' ? 'agy-auto' : resolved,
+      args: tpl.args ?? [],
+      env: tpl.env ?? {},
+      permission: tpl.permission ?? 'allow',
+      whenToUse: tpl.whenToUse ?? '',
+    }
+  }
+  return seeds
+}
+
+/** Prefer a real DSH project directory over the process CWD (which is the profile dir). */
+export function resolveDefaultWorkspaceCwd(ctx) {
+  try {
+    const registry = ctx?.get?.('workspaceRegistry')
+    const list = typeof registry?.list === 'function' ? registry.list() : null
+    const first = Array.isArray(list) ? list[0] : null
+    const candidate = first?.path || first?.directory || first?.dir || ''
+    if (typeof candidate === 'string' && candidate && existsSync(candidate)) return candidate
+  } catch {}
+  return process.cwd()
+}
+
+/**
+ * Delete an ACP session completely: stop it if running, drop every approval, remove the
+ * ledger row and its persisted session directory. Runs inside the DSH host process, which
+ * has the filesystem permission the agent shell does not.
+ */
+export async function deleteAcpSession(ctx, rawChildId) {
+  const ledger = lookupContinuationEntry(rawChildId)
+  const childId = ledger?.childId || String(rawChildId ?? '').trim()
+  if (!childId || !/^session-acp-/.test(childId)) {
+    throw new Error('无效的 ACP 会话 ID')
+  }
+  const run = activeRuns.get(childId)
+  // Mark the id dead *before* cancelling: the run's settlement path writes the ledger
+  // asynchronously, and without the tombstone a quick delete re-creates the row.
+  deletedSessionIds.add(childId)
+  if (run) {
+    try { run.cancel('session-deleted') } catch {}
+    // Give the run a bounded chance to release its session directory/ledger before
+    // the files are removed, so its finalizer can't write a half-deleted session.
+    const deadline = Date.now() + 5_000
+    while (activeRuns.get(childId) === run && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 100))
+    }
+  }
+  cancelAllPendingPermissions(childId)
+  await hibernateWarmSession(childId, 'session-deleted')
+
+  const sessions = readContinuationLedger()
+  if (sessions[childId]) {
+    delete sessions[childId]
+    atomicWriteJson(hubSessionsPath(), { sessions })
+  }
+
+  // Remove the persisted session directory, wherever its encoded cwd root lives.
+  const removedDirs = []
+  const sessionsRoot = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'sessions')
+  try {
+    if (existsSync(sessionsRoot)) {
+      for (const group of readdirSync(sessionsRoot)) {
+        const dir = join(sessionsRoot, group, childId)
+        if (existsSync(dir)) {
+          rmSync(dir, { recursive: true, force: true })
+          removedDirs.push(dir)
+        }
+      }
+    }
+  } catch (error) {
+    ctx.logger?.warn?.(`acp-hub: remove session dir for ${childId} failed: ${String(error?.message ?? error)}`)
+  }
+  emitHubEvent('session-deleted', { childId })
+  return { childId, removedLedger: Boolean(ledger), removedDirs }
+}
+
+/**
+ * Give a brand-new standalone session one complete, renderable welcome turn.
+ *
+ * A session with zero events renders as an empty conversation (that is what made
+ * "+ 新建对话" show a blank page), and every `assistant/message` MUST carry an array
+ * `stream` because the projector calls `expandAssistantStream(payload.stream)`
+ * (omitting it fails history loading with "stream is not iterable").
+ */
+/** Make sure the session's directory is a registered Workspace project, so DSH's
+ *  sidebar/main view treats the new session as a first-class project session instead
+ *  of an orphan it renders as an empty page. */
+export async function ensureWorkspaceProject(ctx, cwd) {
+  if (!cwd || typeof cwd !== 'string') return null
+  try {
+    const registry = ctx?.get?.('workspaceRegistry')
+    if (registry && typeof registry.create === 'function') {
+      const project = await registry.create(cwd)
+      return project ?? null
+    }
+  } catch (error) {
+    ctx?.logger?.warn?.(`acp-hub: register workspace project ${cwd} failed: ${String(error?.message ?? error)}`)
+  }
+  return null
+}
+
+/**
+ * Resolve the profile's default agent preset id WITHOUT starting an Agent
+ * (`AgentPresetRegistry.resolve(undefined)` falls back to the default).
+ *
+ * A session created without `header.agentPreset` has no composition, and DSH renders it
+ * degraded — the conversation surface never mounts `conversation.composer`, so the user sees
+ * a session with no input box. Stamping the preset into the creation header keeps the session
+ * first-class for the UI while the actual turns are still driven by our ACP bridge.
+ */
+export async function resolveDefaultAgentPresetId(ctx) {
+  try {
+    const presets = ctx?.get?.('agentPresets')
+    if (presets && typeof presets.resolve === 'function') {
+      const resolved = await presets.resolve()
+      if (resolved?.id) return String(resolved.id)
+    }
+  } catch (error) {
+    ctx?.logger?.warn?.(`acp-hub: resolve default agent preset failed: ${String(error?.message ?? error)}`)
+  }
+  return ''
+}
+
+/**
+ * Load a DSH session's events & cwd (live from `ctx.sessions`, or cold-read from
+ * `sessionPersistence`) so a main DSH session can be cleanly handed off to an ACP session.
+ */
+export async function readSourceSessionForHandoff(ctx, sourceSessionId) {
+  const sid = String(sourceSessionId ?? '').trim()
+  if (!sid) return { events: [], cwd: '', title: '' }
+  const live = ctx?.sessions?.get?.(sid)
+  if (live) {
+    const events = typeof live.snapshotEvents === 'function' ? live.snapshotEvents() : []
+    return {
+      events: Array.isArray(events) ? events : [],
+      cwd: live.header?.cwd || '',
+      title: live.header?.title || '',
+    }
+  }
+  const persistenceSvc = ctx?.get?.('sessionPersistence')
+  if (persistenceSvc && typeof persistenceSvc.open === 'function') {
+    let handle
+    try {
+      handle = await persistenceSvc.open(sid, 'read')
+      const stored = await handle.read()
+      return {
+        events: Array.isArray(stored?.events) ? stored.events : [],
+        cwd: handle?.header?.cwd || '',
+        title: handle?.header?.title || '',
+      }
+    } catch {
+      return { events: [], cwd: '', title: '' }
+    } finally {
+      try { await handle?.close?.() } catch {}
+    }
+  }
+  return { events: [], cwd: '', title: '' }
+}
+
+/**
+ * Seamless DSH Main Session -> Standalone ACP Session handoff.
+ * Extracts a deterministic 6-slot ContextBridge from `sourceSessionId` (never leaking reasoning),
+ * creates a first-class standalone `session-acp-*` session with `header.agentPreset`, and kicks
+ * off turn 1 carrying the full task context.
+ */
+export async function handoffSessionToAcp(ctx, agentsMap, {
+  sourceSessionId = '',
+  agentId = '',
+  model = '',
+  reasoning = '',
+  prompt = '',
+  cwd: explicitCwd = '',
+  location = 'project',
+  runAcpFn = runAcp,
+} = {}) {
+  const cleanAgentId = String(agentId ?? '').trim().toLowerCase()
+  const enabledList = Array.from(agentsMap.values()).filter(a => a.enabled !== false)
+  const spec = cleanAgentId
+    ? agentsMap.get(cleanAgentId)
+    : (agentsMap.get('antigravity') && agentsMap.get('antigravity').enabled !== false
+      ? agentsMap.get('antigravity')
+      : enabledList[0])
+  if (!spec || spec.enabled === false) {
+    throw new Error(cleanAgentId ? `ACP 智能体 "${cleanAgentId}" 不存在或已停用` : '当前没有已启用的 ACP 智能体')
+  }
+  const resolvedCommand = resolveExecutable(spec.command)
+  if (!resolvedCommand) {
+    throw new Error(`找不到可执行命令 "${spec.command}"`)
+  }
+  const source = await readSourceSessionForHandoff(ctx, sourceSessionId)
+  const initialBridge = source.events.length > 0
+    ? buildContextBridge(source.events, -1, 20_000)
+    : { bridge: null, hasContent: false, throughSeq: -1 }
+
+  const cwd = String(explicitCwd ?? '').trim() || source.cwd || spec.cwd || resolveDefaultWorkspaceCwd(ctx)
+  const effectiveModel = typeof model === 'string' && model.trim() ? model.trim() : (spec.model || '')
+  const effectiveReasoning = typeof reasoning === 'string' && reasoning.trim() ? reasoning.trim() : (spec.reasoning || '')
+  const effectivePrompt = String(prompt ?? '').trim()
+    || (initialBridge.hasContent
+      ? '请承接上方 DSH 会话的任务脉络与当前进度，简要确认你理解的现状并继续推进下一步工作。'
+      : '请检查当前工作区并说明可以如何继续推进任务。')
+  const normalizedLocation = location === 'ad-hoc' ? 'ad-hoc' : 'project'
+  const childId = `session-acp-${randomUUID()}`
+
+  if (normalizedLocation === 'project') await ensureWorkspaceProject(ctx, cwd)
+  const agentPreset = await resolveDefaultAgentPresetId(ctx)
+  const acquired = await acquireChildSession(ctx, childId, false, {
+    cwd,
+    title: deriveSessionTitleFromPrompt(effectivePrompt, `${spec.name} 接力会话`),
+    ...(agentPreset ? { agentPreset } : {}),
+  }, 0)
+  await acquired.persistence?.close?.()
+
+  recordContinuationEntry(childId, {
+    remoteSessionId: '',
+    remoteSessions: {},
+    parentSessionId: '',
+    handoffFromSessionId: String(sourceSessionId ?? '').trim(),
+    agentId: spec.id,
+    label: spec.name,
+    title: deriveSessionTitleFromPrompt(effectivePrompt, `${spec.name} 接力会话`),
+    model: effectiveModel,
+    reasoning: effectiveReasoning,
+    pendingSwitch: null,
+    generation: 1,
+    standalone: true,
+    cwd,
+    location: normalizedLocation,
+    canResume: true,
+    turn: 0,
+    unseenDone: false,
+    unseenError: false,
+  })
+
+  const effectiveSpec = {
+    ...spec,
+    model: effectiveModel,
+    reasoning: effectiveReasoning,
+  }
+  const started = await runAcpFn(null, ctx, effectiveSpec, effectivePrompt, spec.id, 'handoff_to_acp', {
+    resumeChildId: childId,
+    standalone: true,
+    notifyParent: false,
+    cwd,
+    agentsMap,
+    initialBridge,
+    initialBridgeFrom: sourceSessionId ? `dsh:${String(sourceSessionId).slice(0, 20)}` : 'dsh-main',
+  })
+
+  return {
+    childId: started?.childId || childId,
+    sourceSessionId: String(sourceSessionId ?? '').trim(),
+    agentId: spec.id,
+    label: spec.name,
+    model: started?.model || effectiveModel,
+    reasoning: started?.reasoning || effectiveReasoning,
+    bridgedTurns: initialBridge.bridge?.recentTurns?.length ?? 0,
+    bridgedFiles: initialBridge.bridge?.keyFiles?.length ?? 0,
+    hasBridge: Boolean(initialBridge.hasContent),
+    started,
+  }
+}
+
 export function apply(ctx, config = {}) {
   const settingsPath = hubSettingsPath()
-  const loaded = loadMergedSettings(config.agents, settingsPath, legacyMirrorSettingsPath())
+  const seedAgents = {
+    ...buildDefaultSeedAgents(),
+    ...(config.agents && typeof config.agents === 'object' ? config.agents : {}),
+  }
+  const loaded = loadMergedSettings(seedAgents, settingsPath, legacyMirrorSettingsPath())
   const agentsMap = loaded.map
   const deletedSet = loaded.deleted
   let promptDisclosure = loaded.promptDisclosure
@@ -4484,12 +5828,12 @@ export function apply(ctx, config = {}) {
       let toolDisp = () => {}
       let cmdDisp = () => {}
       try {
-        toolDisp = registerDirectAgentTool(ctx, id, getSpec)
+        toolDisp = registerDirectAgentTool(ctx, id, getSpec, agentsMap)
       } catch (error) {
         ctx.logger?.warn?.(`acp-hub: tool register "${id}" skipped: ${String(error?.message ?? error)}`)
       }
       try {
-        cmdDisp = registerDirectAgentCommand(ctx, id, getSpec)
+        cmdDisp = registerDirectAgentCommand(ctx, id, getSpec, agentsMap)
       } catch (error) {
         ctx.logger?.warn?.(`acp-hub: command register "/${id}" skipped: ${String(error?.message ?? error)}`)
       }
@@ -4509,6 +5853,12 @@ export function apply(ctx, config = {}) {
       try { run.cancel('plugin-disposed') } catch {}
     }
     activeRuns.clear()
+    for (const [cid] of pendingPermissions) {
+      try { cancelAllPendingPermissions(cid) } catch {}
+    }
+    pendingPermissions.clear()
+    closeAllSseSubscribers()
+    void hibernateAllWarmSessions('plugin-disposed')
   }, 'acp-hub: cleanup dynamic tools and active ACP children')
 
   // Single narrow always-visible dispatcher (`delegate_acp`) + on-demand full catalog (`list_acp_agents`)
@@ -4544,13 +5894,13 @@ export function apply(ctx, config = {}) {
       const resumeChildId = typeof args?.resumeChildId === 'string' && args.resumeChildId.trim()
         ? args.resumeChildId.trim()
         : undefined
-      const started = await runAcp(parent, ctx, spec, task, key, 'delegate_acp', { cwd, resumeChildId })
+      const started = await runAcp(parent, ctx, spec, task, key, 'delegate_acp', { cwd, resumeChildId, agentsMap })
       return {
         kind: 'activation',
-        name: key,
-        agent: key,
-        label: spec.name,
-        model: spec.model ?? '',
+        name: started.agentId || key,
+        agent: started.agentId || key,
+        label: (agentsMap.get(started.agentId || key) || spec).name,
+        model: started.model || spec.model || '',
         childId: started.childId,
         parentSessionId: started.parentSessionId,
         startedAt: started.startedAt,
@@ -4618,7 +5968,317 @@ export function apply(ctx, config = {}) {
     },
   }), 'acp-hub: list_acp_agents tool')
 
+  function stageSessionRouteSwitch(rawChildId, { agentId, model, reasoning, clear = false } = {}) {
+    const ledger = lookupContinuationEntry(rawChildId)
+    if (!ledger) throw new Error(`未找到该 ACP 会话记录 "${rawChildId}"`)
+    const childId = ledger.childId
+    const effectiveAgentId = (typeof agentId === 'string' && agentId.trim())
+      ? agentId.trim().toLowerCase()
+      : ledger.agentId
+    const spec = agentsMap.get(effectiveAgentId)
+    if (!spec || spec.enabled === false) {
+      throw new Error(`ACP 智能体 "${effectiveAgentId}" 不存在或已停用`)
+    }
+    const isSameEngine = effectiveAgentId === (ledger.agentId || '')
+    const nextModel = typeof model === 'string'
+      ? model.trim()
+      : (isSameEngine ? (ledger.model || '') : (spec.model || ''))
+    const nextReasoning = typeof reasoning === 'string'
+      ? reasoning.trim()
+      : (isSameEngine && nextModel === (ledger.model || '') ? (ledger.reasoning || '') : '')
+    const sameAsEffective = !clear
+      && isSameEngine
+      && nextModel === (ledger.model || '')
+      && nextReasoning === (ledger.reasoning || '')
+    const nextPending = (clear || sameAsEffective)
+      ? null
+      : {
+        agentId: effectiveAgentId,
+        model: nextModel,
+        reasoning: nextReasoning,
+        requestedAt: Date.now(),
+      }
+    const immediateApply = Boolean(ledger.standalone && Number(ledger.turn ?? 0) === 0 && !activeRuns.has(childId) && !clear)
+    recordContinuationEntry(childId, immediateApply
+      ? {
+        agentId: effectiveAgentId,
+        label: spec.name,
+        model: nextModel,
+        reasoning: nextReasoning,
+        pendingSwitch: null,
+      }
+      : { pendingSwitch: nextPending })
+    const updated = lookupContinuationEntry(childId)
+    return {
+      childId,
+      immediate: immediateApply,
+      crossEngine: Boolean(ledger.agentId && ledger.agentId !== effectiveAgentId),
+      pendingSwitch: updated?.pendingSwitch ?? null,
+      agentId: updated?.agentId ?? effectiveAgentId,
+      model: updated?.model ?? nextModel,
+      reasoning: updated?.reasoning ?? nextReasoning,
+    }
+  }
+
+  ctx.effect(() => ctx.tools.register({
+    name: 'acp_set_model',
+    description: 'Stage an engine/model/reasoning switch on an existing ACP child session (effective on its next prompt). Supports same-engine hot model switch via ACP set_config_option and cross-engine switch (e.g. antigravity <-> dsh-acp) with deterministic ContextBridge handoff.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['childId'],
+      properties: {
+        childId: { type: 'string', description: 'Target session-acp-* childId (or unambiguous prefix).' },
+        agent: { type: 'string', description: 'Optional target ACP agent id (e.g. antigravity, dsh-acp). Defaults to the session current agent.' },
+        model: { type: 'string', description: 'Target model id supported by the target ACP agent.' },
+        reasoning: { type: 'string', description: 'Optional reasoning / thought_level value (auto-downgraded if unsupported by the target model).' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          childId: { type: 'string' },
+          agentId: { type: 'string' },
+          model: { type: 'string' },
+          reasoning: { type: 'string' },
+          crossEngine: { type: 'boolean' },
+        },
+      },
+      render: (_args, value) => text(
+        `Staged route switch for ${value.childId}: engine=${value.agentId}${value.model ? `, model=${value.model}` : ''}${value.reasoning ? `, reasoning=${value.reasoning}` : ''}${value.crossEngine ? ' (cross-engine ContextBridge handoff on next turn)' : ' (same-engine hot switch on next turn)'}.`,
+      ),
+    },
+    isConcurrencySafe: () => true,
+    async execute(args) {
+      return stageSessionRouteSwitch(args?.childId, {
+        agentId: args?.agent,
+        model: args?.model,
+        reasoning: args?.reasoning,
+      })
+    },
+  }), 'acp-hub: acp_set_model tool')
+
+  ctx.effect(() => ctx.tools.register({
+    name: 'acp_delete_session',
+    description: 'Permanently delete an ACP child session (stop it, drop pending approvals, remove its ledger row and persisted history). Use to clean up broken or obsolete session-acp-* sessions. Irreversible.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['childId'],
+      properties: {
+        childId: { type: 'string', description: 'Target session-acp-* childId (or unambiguous prefix).' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          childId: { type: 'string' },
+          removedLedger: { type: 'boolean' },
+          removedDirs: { type: 'array', items: { type: 'string' } },
+        },
+      },
+      render: (_args, value) => text(
+        `Deleted ACP session ${value.childId} (ledger row: ${value.removedLedger ? 'removed' : 'absent'}, ${value.removedDirs.length} history dir(s) removed).`,
+      ),
+    },
+    isConcurrencySafe: () => false,
+    async execute(args) {
+      return deleteAcpSession(ctx, args?.childId)
+    },
+  }), 'acp-hub: acp_delete_session tool')
+
+  ctx.effect(() => ctx.tools.register({
+    name: 'handoff_to_acp',
+    description: 'Hand off the current DSH session into a new standalone ACP session (e.g. antigravity, dsh-acp, codex) carrying a deterministic 6-slot ContextBridge summary of recent turns, plan, task state, key files, and tool outputs. Use when the user asks to transfer or continue the current main session work inside an external ACP agent.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        agent: { type: 'string', description: 'Target ACP agent id (defaults to antigravity or first enabled agent).' },
+        model: { type: 'string', description: 'Optional target model id.' },
+        reasoning: { type: 'string', description: 'Optional reasoning / thought_level value.' },
+        prompt: { type: 'string', description: 'Optional opening instruction for the handed-off ACP session.' },
+        sourceSessionId: { type: 'string', description: 'Optional DSH session id to bridge from (defaults to the calling session).' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          childId: { type: 'string' },
+          agentId: { type: 'string' },
+          label: { type: 'string' },
+          model: { type: 'string' },
+          bridgedTurns: { type: 'number' },
+          bridgedFiles: { type: 'number' },
+          hasBridge: { type: 'boolean' },
+        },
+      },
+      render: (_args, value) => text(
+        `Handed off to standalone ACP session ${value.childId} (${value.label}${value.model ? ` · ${value.model}` : ''}; bridged ${value.bridgedTurns} turn(s), ${value.bridgedFiles} key file(s)).`,
+      ),
+    },
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      const sourceSessionId = typeof args?.sourceSessionId === 'string' && args.sourceSessionId.trim()
+        ? args.sourceSessionId.trim()
+        : (exec?.agent?.session?.id || '')
+      return await handoffSessionToAcp(ctx, agentsMap, {
+        sourceSessionId,
+        agentId: args?.agent || '',
+        model: args?.model || '',
+        reasoning: args?.reasoning || '',
+        prompt: args?.prompt || '',
+      })
+    },
+  }), 'acp-hub: handoff_to_acp tool')
+
+  ctx.effect(() => ctx.tools.register({
+    name: 'acp_hibernate',
+    description: 'Hibernate a warm ACP session (or "all" idle warm sessions) to free child process memory without losing conversation history; the next message auto-wakes it.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        childId: { type: 'string', description: 'Target session-acp-* id or "all" (default: "all").' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          // Single type only: DSH rejects `type: [...]` arrays at registration time.
+          hibernated: { type: 'number', description: 'Number of warm sessions that were hibernated.' },
+          skipped: { type: 'number', description: 'Sessions skipped because they were running or awaiting approval.' },
+        },
+      },
+      render: (_args, value) => text(
+        `Hibernated ${Number(value?.hibernated ?? 0)} idle warm ACP session(s)`
+        + `${value?.skipped ? ` (${value.skipped} active/blocked skipped)` : ''}.`,
+      ),
+    },
+    isConcurrencySafe: () => true,
+    async execute(args) {
+      const target = typeof args?.childId === 'string' && args.childId.trim() ? args.childId.trim() : 'all'
+      if (target === 'all') {
+        return await hibernateIdleWarmSessions('tool-hibernate-all')
+      }
+      if (activeRuns.has(target)) {
+        throw new Error(`ACP 会话 "${target}" 正在运行，无法休眠`)
+      }
+      const done = await hibernateWarmSession(target, 'tool-hibernate')
+      return { hibernated: done ? 1 : 0, skipped: 0 }
+    },
+  }), 'acp-hub: acp_hibernate tool')
+
+  ctx.effect(() => ctx.tools.register({
+    name: 'acp_checkpoints',
+    description: 'Inspect recorded hidden Git Ref workspace checkpoints and per-turn file diffs for an ACP session.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['childId'],
+      properties: {
+        childId: { type: 'string', description: 'Target session-acp-* id (or unambiguous prefix).' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          childId: { type: 'string' },
+          gitAvailable: { type: 'boolean' },
+          checkpoints: { type: 'array' },
+          checkpointDiffs: { type: 'object' },
+          // Present only when a capture attempt failed; explains an empty snapshot list.
+          diagnostic: { type: 'object' },
+          // `type: ['object','null']` is rejected; the key is omitted when absent.
+          lastCheckpointDiff: { type: 'object' },
+        },
+      },
+      render: (_args, value) => {
+        const pre = (value.checkpoints || []).filter(c => c.stage === 'pre')
+        const diag = value.diagnostic
+        if (pre.length === 0) {
+          return text([
+            `No workspace checkpoints recorded for ${value.childId}.`,
+            value.gitAvailable === false
+              ? 'git: NOT FOUND (set DSH_ACP_GIT to a git executable, or install git)'
+              : 'git: found',
+            diag
+              ? `last capture failed -> reason=${diag.reason} stage=${diag.stage}`
+                + `${diag.error ? ` error=${String(diag.error).slice(0, 200)}` : ''}`
+                + `${diag.cwd ? ` cwd=${diag.cwd}` : ''}`
+              : 'no capture error recorded',
+          ].join('\n'))
+        }
+        return text([
+          `Workspace checkpoints for ${value.childId} (${pre.length} turn(s)):`,
+          ...pre.map(c => `- Turn ${c.turn}: ${(c.treeSha || '').slice(0, 10)} (${c.ref || ''})`
+            + `${c.snapshotMode === 'stash' ? ' [tracked-only]' : ''}`),
+          value.lastCheckpointDiff?.changed ? `Latest diff: ${value.lastCheckpointDiff.stat}` : '',
+          pre.some(c => c.snapshotMode === 'stash')
+            ? 'Note: these snapshots were captured without untracked files (git add -A failed in this workspace).'
+            : '',
+          pre.find(c => c.snapshotWarning)?.snapshotWarning
+            ? `git add reason: ${String(pre.find(c => c.snapshotWarning).snapshotWarning).slice(0, 200)}`
+            : '',
+        ].filter(Boolean).join('\n'))
+      },
+    },
+    isConcurrencySafe: () => true,
+    async execute(args) {
+      const ledger = lookupContinuationEntry(args?.childId)
+      if (!ledger) throw new Error(`未找到该 ACP 会话记录 "${args?.childId || ''}"`)
+      // Prefer the live diagnostic; fall back to the one persisted on the session so a
+      // failure remains explainable after a plugin reload.
+      const diag = lastCheckpointDiagnostic() || ledger.checkpointDiagnostic || null
+      return {
+        childId: ledger.childId,
+        gitAvailable: Boolean(resolveGitBinary(ledger.cwd || '')),
+        checkpoints: Array.isArray(ledger.checkpoints) ? ledger.checkpoints : [],
+        checkpointDiffs: ledger.checkpointDiffs || {},
+        ...(diag ? { diagnostic: diag } : {}),
+        ...(ledger.lastCheckpointDiff && typeof ledger.lastCheckpointDiff === 'object'
+          ? { lastCheckpointDiff: ledger.lastCheckpointDiff }
+          : {}),
+      }
+    },
+  }), 'acp-hub: acp_checkpoints tool')
+
   if (typeof ctx.commands?.register === 'function') {
+    ctx.effect(() => ctx.commands.register({
+      name: 'acp-handoff',
+      description: '将当前 DSH 会话上下文一键移交到独立 ACP 会话（用法: /acp-handoff [agentId] [补充说明]）',
+      input: { hint: '[agentId] [补充说明]' },
+      handler: async ({ rawInput, session, agent }) => {
+        const raw = typeof rawInput === 'string' ? rawInput.trim() : ''
+        const parts = raw ? raw.split(/\s+/) : []
+        let targetAgent = ''
+        let prompt = raw
+        if (parts.length > 0 && agentsMap.has(parts[0].toLowerCase())) {
+          targetAgent = parts[0].toLowerCase()
+          prompt = parts.slice(1).join(' ').trim()
+        }
+        const sourceSessionId = session?.id || agent?.session?.id || ''
+        try {
+          const res = await handoffSessionToAcp(ctx, agentsMap, {
+            sourceSessionId,
+            agentId: targetAgent,
+            prompt,
+          })
+          return {
+            kind: 'success',
+            text: `已将当前会话移交至 ${res.label}（${res.childId}，携带 ${res.bridgedTurns} 条历史对话与 ${res.bridgedFiles} 个关键文件），请在侧栏打开查看。`,
+          }
+        } catch (err) {
+          return { kind: 'error', text: `移交失败：${String(err?.message ?? err)}` }
+        }
+      },
+    }), 'acp-hub: /acp-handoff command')
+
     ctx.effect(() => ctx.commands.register({
       name: 'acp-stop',
       description: '停止正在运行的 ACP 委派子会话（传入 childId 前缀或 all）',
@@ -4690,7 +6350,200 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  function buildSessionLiveEntry(cid, rec) {
+    const active = activeRuns.get(cid)
+    const agentId = active?.agentId ?? rec?.agentId ?? ''
+    const spec = agentId ? agentsMap.get(agentId) : undefined
+    const turn = Number(rec?.turn ?? 0)
+    const allowResume = spec ? spec.allowResume !== false : true
+    const canResume = Boolean(spec && spec.enabled !== false && (rec?.standalone || (rec?.canResume && allowResume)))
+    const pendingPerm = firstPendingPermission(cid)
+    const warm = warmSessions.get(cid)
+    const resolvedModel = active?.model
+      || rec?.model
+      || spec?.model
+      || (agentId ? extractEffectiveModelHint(inferClientFamily(agentId, spec), spec?.model, '') : '')
+    const resolvedReasoning = active?.reasoning ?? rec?.reasoning ?? spec?.reasoning ?? ''
+    const pendingSwitch = rec?.pendingSwitch && typeof rec.pendingSwitch === 'object' ? rec.pendingSwitch : null
+    return {
+      childId: cid,
+      running: Boolean(active),
+      parentSessionId: active?.parentSessionId ?? rec?.parentSessionId ?? '',
+      handoffFromSessionId: rec?.handoffFromSessionId ?? '',
+      agentId,
+      label: active?.label || spec?.name || rec?.label || (agentId || 'ACP'),
+      title: rec?.title ?? '',
+      model: resolvedModel,
+      reasoning: resolvedReasoning,
+      pendingSwitch,
+      generation: Number(active?.generation ?? rec?.generation ?? 1),
+      standalone: Boolean(rec?.standalone),
+      cwd: rec?.cwd ?? '',
+      location: rec?.location === 'ad-hoc' ? 'ad-hoc' : 'project',
+      turn,
+      round: active?.round ?? turn,
+      startedAt: active?.startedAt ?? null,
+      allowResume,
+      remoteResumable: Boolean(rec?.canResume || rec?.standalone),
+      canResume,
+      status: deriveHerdrSessionStatus(cid, active, rec, Boolean(pendingPerm)),
+      warm: Boolean(warm && !warm.disposed),
+      hibernated: Boolean(rec?.hibernatedAt) && !warm,
+      checkpoints: Array.isArray(rec?.checkpoints) ? rec.checkpoints.slice(-12) : [],
+      checkpointDiffs: (rec?.checkpointDiffs && typeof rec.checkpointDiffs === 'object') ? rec.checkpointDiffs : {},
+      lastCheckpointDiff: rec?.lastCheckpointDiff ?? null,
+      checkpointPending: Boolean(rec?.checkpointPending),
+      pendingPermission: pendingPerm
+        ? {
+          requestId: pendingPerm.requestId,
+          toolTitle: pendingPerm.toolTitle,
+          toolKind: pendingPerm.toolKind,
+          options: pendingPerm.options,
+          createdAt: pendingPerm.createdAt,
+        }
+        : null,
+      updatedAt: Number(rec?.updatedAt ?? 0),
+    }
+  }
+
+  function buildAllSessionsSnapshot(limit = 40) {
+    const ledger = readContinuationLedger()
+    const entries = Object.entries(ledger)
+      .map(([cid, rec]) => buildSessionLiveEntry(cid, rec))
+      .sort((a, b) => (Number(b.running) - Number(a.running)) || (b.updatedAt - a.updatedAt))
+    return limit > 0 ? entries.slice(0, limit) : entries
+  }
+
   const routes = [
+    {
+      path: '/api/acp-hub.events',
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        const encoder = new TextEncoder()
+        let unsubscribe = null
+        let heartbeat = null
+        let closed = false
+        const stream = new ReadableStream({
+          start(controller) {
+            const safeSend = (eventName, data) => {
+              if (closed) return
+              try {
+                controller.enqueue(encoder.encode(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`))
+              } catch {
+                cleanup()
+              }
+            }
+            const cleanup = () => {
+              if (closed) return
+              closed = true
+              if (heartbeat) {
+                clearInterval(heartbeat)
+                heartbeat = null
+              }
+              if (unsubscribe) {
+                try { unsubscribe() } catch {}
+                unsubscribe = null
+              }
+              try { controller.close() } catch {}
+            }
+            // Immediate snapshot so every mounted UI component (sidebar rows, composer,
+            // delegation cards, panel) hydrates without waiting for any poll interval.
+            safeSend('snapshot', {
+              sessions: buildAllSessionsSnapshot(80),
+              activeCount: activeRuns.size,
+              at: Date.now(),
+            })
+            unsubscribe = subscribeHubEvents((ev) => {
+              if (ev.type === 'close') {
+                cleanup()
+                return
+              }
+              if (ev.type === 'session-deleted' && ev.childId) {
+                safeSend('session-deleted', { childId: ev.childId, at: ev.at })
+                return
+              }
+              if (ev.childId) {
+                const rec = lookupContinuationEntry(ev.childId)
+                if (rec || activeRuns.has(ev.childId)) {
+                  safeSend('session', {
+                    childId: ev.childId,
+                    session: buildSessionLiveEntry(ev.childId, rec),
+                    activeCount: activeRuns.size,
+                    at: ev.at,
+                  })
+                  return
+                }
+              }
+              safeSend('snapshot', {
+                sessions: buildAllSessionsSnapshot(80),
+                activeCount: activeRuns.size,
+                at: ev.at,
+              })
+            })
+            heartbeat = setInterval(() => {
+              if (closed) return
+              try {
+                controller.enqueue(encoder.encode(`: ping ${Date.now()}\n\n`))
+              } catch {
+                cleanup()
+              }
+            }, 25_000)
+            heartbeat.unref?.()
+            if (request?.signal) {
+              if (request.signal.aborted) cleanup()
+              else request.signal.addEventListener('abort', cleanup, { once: true })
+            }
+          },
+          cancel() {
+            closed = true
+            if (heartbeat) {
+              clearInterval(heartbeat)
+              heartbeat = null
+            }
+            if (unsubscribe) {
+              try { unsubscribe() } catch {}
+              unsubscribe = null
+            }
+          },
+        })
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            'content-type': 'text/event-stream; charset=utf-8',
+            'cache-control': 'no-cache, no-transform',
+            'x-accel-buffering': 'no',
+          },
+        })
+      },
+    },
+    {
+      path: '/api/acp-hub.handoff',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        const body = await readJsonBody(request)
+        try {
+          const result = await handoffSessionToAcp(ctx, agentsMap, {
+            sourceSessionId: typeof body?.sourceSessionId === 'string' ? body.sourceSessionId : '',
+            agentId: typeof body?.agentId === 'string' ? body.agentId : '',
+            model: typeof body?.model === 'string' ? body.model : '',
+            reasoning: typeof body?.reasoning === 'string' ? body.reasoning : '',
+            prompt: typeof body?.prompt === 'string' ? body.prompt : '',
+            cwd: typeof body?.cwd === 'string' ? body.cwd : '',
+            location: body?.location === 'ad-hoc' ? 'ad-hoc' : 'project',
+          })
+          const ledger = lookupContinuationEntry(result.childId)
+          return jsonResponse(200, {
+            ok: true,
+            ...result,
+            session: buildSessionLiveEntry(result.childId, ledger),
+          })
+        } catch (error) {
+          return jsonResponse(200, { ok: false, error: String(error?.message ?? error) })
+        }
+      },
+    },
     {
       path: '/api/acp-hub.icon',
       methods: ['GET'],
@@ -4716,7 +6569,9 @@ export function apply(ctx, config = {}) {
           model: r.model,
           round: r.round,
           startedAt: r.startedAt,
+          status: r.status || 'working',
         })),
+        recentSessions: buildAllSessionsSnapshot(16),
         hostMcpCandidates: discoverRawHostDshMcpServers(ctx).map(srv => ({
           id: normalizeAcpServerName(srv.name),
           name: srv.name,
@@ -4737,30 +6592,196 @@ export function apply(ctx, config = {}) {
       fetch: async (request) => {
         const childId = (new URL(request.url, 'http://acp-hub.invalid').searchParams.get('childId') ?? '').trim()
         if (!childId) return jsonResponse(200, { ok: false, error: 'missing childId' })
-        const active = activeRuns.get(childId)
         const ledger = lookupContinuationEntry(childId)
-        const agentId = active?.agentId ?? ledger?.agentId ?? ''
-        const spec = agentId ? agentsMap.get(agentId) : undefined
-        const resolvedModel = active?.model
-          || spec?.model
-          || ledger?.model
-          || (agentId ? extractEffectiveModelHint(inferClientFamily(agentId, spec), spec?.model, '') : '')
         return jsonResponse(200, {
           ok: true,
-          session: {
-            childId,
-            running: Boolean(active),
-            agentId,
-            label: active?.label || spec?.name || ledger?.label || (agentId || 'ACP'),
-            model: resolvedModel,
-            round: active?.round ?? Number(ledger?.turn ?? 1),
-            startedAt: active?.startedAt ?? null,
-            allowResume: spec ? spec.allowResume !== false : true,
-            remoteResumable: Boolean(ledger?.canResume),
-            canResume: Boolean(ledger?.canResume) && Boolean(spec && spec.enabled !== false && spec.allowResume !== false),
-            parentSessionId: active?.parentSessionId ?? ledger?.parentSessionId ?? '',
-          },
+          session: buildSessionLiveEntry(childId, ledger),
         })
+      },
+    },
+    {
+      path: '/api/acp-hub.debug-composer',
+      methods: ['GET', 'POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        if (request.method === 'POST') {
+          try {
+            const body = await readJsonBody(request)
+            composerDebugLog.push({
+              at: Date.now(),
+              phase: String(body?.phase ?? 'unknown'),
+              childId: String(body?.childId ?? ''),
+              error: body?.error ? String(body.error) : '',
+              stack: body?.stack ? String(body.stack) : '',
+              matchedKeys: Array.isArray(body?.matchedKeys) ? body.matchedKeys.map(String) : [],
+            })
+            if (composerDebugLog.length > 60) composerDebugLog.splice(0, composerDebugLog.length - 60)
+          } catch {}
+          return jsonResponse(200, { ok: true })
+        }
+        return jsonResponse(200, { ok: true, entries: composerDebugLog.slice(-40) })
+      },
+    },
+    {
+      path: '/api/acp-hub.create-session',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        const body = await readJsonBody(request)
+        const agentId = typeof body?.agentId === 'string' ? body.agentId.trim().toLowerCase() : ''
+        const spec = agentsMap.get(agentId)
+        if (!spec || spec.enabled === false) {
+          return jsonResponse(200, { ok: false, error: `ACP 智能体 "${agentId}" 不存在或已停用` })
+        }
+        const resolvedCommand = resolveExecutable(spec.command)
+        if (!resolvedCommand) {
+          return jsonResponse(200, { ok: false, error: `找不到可执行命令 "${spec.command}"` })
+        }
+        const model = typeof body?.model === 'string' && body.model.trim() ? body.model.trim() : (spec.model || '')
+        const reasoning = typeof body?.reasoning === 'string' ? body.reasoning.trim() : (spec.reasoning || '')
+        const cwd = typeof body?.cwd === 'string' && body.cwd.trim()
+          ? body.cwd.trim()
+          : (spec.cwd || resolveDefaultWorkspaceCwd(ctx))
+        const childId = `session-acp-${randomUUID()}`
+        // Vibex-style placement: `project` sessions join the workspace grouping, `ad-hoc`
+        // (临时会话) deliberately stay outside any project — usable for one-off runs.
+        const location = body?.location === 'ad-hoc' ? 'ad-hoc' : 'project'
+        try {
+          if (location === 'project') await ensureWorkspaceProject(ctx, cwd)
+          const agentPreset = await resolveDefaultAgentPresetId(ctx)
+          // No synthetic events here. A hand-written welcome turn is not accepted by the
+          // DSH projection (the transcript renders the seeded user line but no assistant
+          // body), and a zero-event session stays "blank". The first real turn is driven by
+          // `/api/acp-hub.followup`, which appends genuine user/assistant events through the
+          // same AcpMirrorStream path every working session uses.
+          const acquired = await acquireChildSession(ctx, childId, false, {
+            cwd,
+            title: `${spec.name} 会话`,
+            ...(agentPreset ? { agentPreset } : {}),
+          }, 0)
+          await acquired.persistence?.close?.()
+          recordContinuationEntry(childId, {
+            remoteSessionId: '',
+            remoteSessions: {},
+            parentSessionId: '',
+            agentId,
+            label: spec.name,
+            model,
+            reasoning,
+            pendingSwitch: null,
+            generation: 1,
+            standalone: true,
+            cwd,
+            location,
+            canResume: true,
+            turn: 0,
+            unseenDone: false,
+            unseenError: false,
+          })
+          return jsonResponse(200, {
+            ok: true,
+            childId,
+            session: {
+              childId,
+              running: false,
+              agentId,
+              label: spec.name,
+              model,
+              reasoning,
+              pendingSwitch: null,
+              generation: 1,
+              standalone: true,
+              status: 'idle',
+              warm: false,
+              hibernated: false,
+              cwd,
+              round: 0,
+              startedAt: null,
+              allowResume: true,
+              remoteResumable: true,
+              canResume: true,
+              parentSessionId: '',
+              checkpoints: [],
+              lastCheckpointDiff: null,
+              pendingPermission: null,
+            },
+          })
+        } catch (error) {
+          return jsonResponse(200, { ok: false, error: String(error?.message ?? error) })
+        }
+      },
+    },
+    {
+      path: '/api/acp-hub.set-session-route',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        const body = await readJsonBody(request)
+        const childId = typeof body?.childId === 'string' ? body.childId.trim() : ''
+        if (!childId) return jsonResponse(200, { ok: false, error: 'missing childId' })
+        try {
+          const result = stageSessionRouteSwitch(childId, {
+            agentId: body?.agentId,
+            model: body?.model,
+            reasoning: body?.reasoning,
+            clear: Boolean(body?.clear),
+          })
+          return jsonResponse(200, { ok: true, ...result })
+        } catch (error) {
+          return jsonResponse(200, { ok: false, error: String(error?.message ?? error) })
+        }
+      },
+    },
+    {
+      path: '/api/acp-hub.unified-catalog',
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        const force = new URL(request.url, 'http://acp-hub.invalid').searchParams.get('refresh') === '1'
+        const enabledAgents = Array.from(agentsMap.values()).filter(a => a.enabled !== false)
+        const results = await Promise.all(enabledAgents.map(async (spec) => {
+          const resolved = resolveExecutable(spec.command)
+          if (!resolved) {
+            return {
+              agentId: spec.id,
+              name: spec.name,
+              family: inferClientFamily(spec.id, spec),
+              ready: false,
+              models: [],
+              current: spec.model || '',
+              reasoning: [],
+              reasoningCurrent: spec.reasoning || '',
+              error: `未找到命令: ${spec.command}`,
+            }
+          }
+          try {
+            const cat = await probeAcpCatalog(ctx, spec, { forceRefresh: force })
+            return {
+              agentId: spec.id,
+              name: spec.name,
+              family: inferClientFamily(spec.id, spec),
+              ready: true,
+              models: Array.isArray(cat.models) ? cat.models : [],
+              current: cat.current || spec.model || '',
+              reasoning: Array.isArray(cat.reasoning) ? cat.reasoning : [],
+              reasoningCurrent: cat.reasoningCurrent || spec.reasoning || '',
+              reasoningConfigId: cat.reasoningConfigId || '',
+            }
+          } catch (error) {
+            return {
+              agentId: spec.id,
+              name: spec.name,
+              family: inferClientFamily(spec.id, spec),
+              ready: false,
+              models: spec.model ? [{ value: spec.model, name: spec.model }] : [],
+              current: spec.model || '',
+              reasoning: [],
+              reasoningCurrent: spec.reasoning || '',
+              error: String(error?.message ?? error),
+            }
+          }
+        }))
+        return jsonResponse(200, { ok: true, engines: results })
       },
     },
     {
@@ -4779,17 +6800,19 @@ export function apply(ctx, config = {}) {
         if (!ledger || !ledger.agentId) {
           return jsonResponse(200, { ok: false, error: '未找到该 ACP 子会话的远端续接记录' })
         }
-        const spec = agentsMap.get(ledger.agentId)
+        const targetAgentId = ledger.pendingSwitch?.agentId || ledger.agentId
+        const spec = agentsMap.get(targetAgentId)
         if (!spec || spec.enabled === false) {
-          return jsonResponse(200, { ok: false, error: `ACP 智能体 "${ledger.agentId}" 不存在或已停用` })
+          return jsonResponse(200, { ok: false, error: `ACP 智能体 "${targetAgentId}" 不存在或已停用（已阻止发送，未回退旧引擎）` })
         }
-        if (spec.allowResume === false) {
+        if (spec.allowResume === false && !ledger.standalone) {
           return jsonResponse(200, { ok: false, error: `已在配置中关闭 "${spec.name}" 的同子会话续接，禁止在原会话继续追问` })
         }
         try {
-          const started = await runAcp(null, ctx, spec, prompt, ledger.agentId, ledger.agentId, {
+          const started = await runAcp(null, ctx, spec, prompt, targetAgentId, targetAgentId, {
             resumeChildId: childId,
             notifyParent,
+            agentsMap,
           })
           return jsonResponse(200, { ok: true, started })
         } catch (error) {
@@ -4840,6 +6863,7 @@ export function apply(ctx, config = {}) {
             installed: Boolean(resolvedCommand),
             alreadyAdded: agentsMap.has(tpl.id),
             args: tpl.args,
+            env: tpl.env ?? {},
             commandLine: formatCommandLine(resolvedCommand ?? tpl.candidates[tpl.candidates.length - 1], tpl.args ?? []),
             permission: tpl.permission,
             whenToUse: tpl.whenToUse,
@@ -5003,6 +7027,222 @@ export function apply(ctx, config = {}) {
         if (!hit) return jsonResponse(200, { ok: false, error: '该子任务已结束或不存在' })
         hit.cancel('ui-cancel')
         return jsonResponse(200, { ok: true, stopped: 1 })
+      },
+    },
+    {
+      path: '/api/acp-hub.resolve-permission',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        const body = await readJsonBody(request)
+        const childId = typeof body?.childId === 'string' ? body.childId.trim() : ''
+        if (!childId) return jsonResponse(200, { ok: false, error: 'missing childId' })
+        const entry = firstPendingPermission(childId)
+        if (!entry) return jsonResponse(200, { ok: false, error: '该会话当前没有待审批的权限请求' })
+        let optionId = typeof body?.optionId === 'string' ? body.optionId.trim() : ''
+        const decision = typeof body?.decision === 'string' ? body.decision.trim() : ''
+        if (!optionId && decision) {
+          if (decision === 'reject') {
+            const rejectOpt = entry.options.find(o => o.kind === 'reject_once' || o.kind === 'reject_always')
+            optionId = rejectOpt?.optionId || ''
+          } else if (decision === 'allow') {
+            const allowOpt = entry.options.find(o => o.kind === 'allow_once' || o.kind === 'allow_always')
+              || entry.options[0]
+            optionId = allowOpt?.optionId || ''
+          }
+        }
+        if (!optionId) {
+          resolvePendingPermission(childId, { outcome: 'cancelled' })
+          return jsonResponse(200, { ok: true, resolved: 'cancelled' })
+        }
+        resolvePendingPermission(childId, { optionId })
+        return jsonResponse(200, { ok: true, resolved: 'selected', optionId })
+      },
+    },
+    {
+      path: '/api/acp-hub.ack-session',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        const body = await readJsonBody(request)
+        const childId = typeof body?.childId === 'string' ? body.childId.trim() : ''
+        if (!childId) return jsonResponse(200, { ok: false, error: 'missing childId' })
+        const ledger = lookupContinuationEntry(childId)
+        if (!ledger) return jsonResponse(200, { ok: false, error: '未找到该 ACP 会话记录' })
+        recordContinuationEntry(childId, { unseenDone: false, unseenError: false })
+        return jsonResponse(200, { ok: true, status: 'idle' })
+      },
+    },
+    {
+      path: '/api/acp-hub.hibernate',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        const body = await readJsonBody(request)
+        const childId = typeof body?.childId === 'string' ? body.childId.trim() : ''
+        if (childId === 'all') {
+          const result = await hibernateIdleWarmSessions('ui-hibernate-all')
+          return jsonResponse(200, {
+            ok: true,
+            hibernated: result.hibernated,
+            skipped: result.skipped,
+            ...(result.skipped > 0 ? { note: `${result.skipped} 个会话正在运行或等待审批，已跳过` } : {}),
+          })
+        }
+        if (!childId) return jsonResponse(200, { ok: false, error: 'missing childId' })
+        if (activeRuns.has(childId)) {
+          return jsonResponse(200, { ok: false, error: '该会话正在运行，无法休眠' })
+        }
+        const done = await hibernateWarmSession(childId, 'ui-hibernate')
+        return jsonResponse(200, { ok: true, hibernated: done })
+      },
+    },
+    {
+      path: '/api/acp-hub.checkpoints',
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        const childId = (new URL(request.url, 'http://acp-hub.invalid').searchParams.get('childId') ?? '').trim()
+        if (!childId) return jsonResponse(200, { ok: false, error: 'missing childId' })
+        const ledger = lookupContinuationEntry(childId)
+        if (!ledger) return jsonResponse(200, { ok: false, error: '未找到该 ACP 会话记录' })
+        return jsonResponse(200, {
+          ok: true,
+          childId,
+          cwd: ledger.cwd ?? '',
+          checkpoints: Array.isArray(ledger.checkpoints) ? ledger.checkpoints : [],
+          checkpointDiffs: (ledger.checkpointDiffs && typeof ledger.checkpointDiffs === 'object') ? ledger.checkpointDiffs : {},
+          lastCheckpointDiff: ledger.lastCheckpointDiff ?? null,
+          checkpointPending: Boolean(ledger.checkpointPending),
+          // Surface checkpoint capability so an empty snapshot list can be explained
+          // (missing git) instead of looking like "this turn changed nothing".
+          checkpointAvailable: Boolean(resolveGitBinary(ledger.cwd || '')),
+          checkpointDiagnostic: lastCheckpointDiagnostic() || ledger.checkpointDiagnostic || null,
+          location: ledger.location === 'ad-hoc' ? 'ad-hoc' : 'project',
+        })
+      },
+    },
+    {
+      path: '/api/acp-hub.restore-checkpoint',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        const body = await readJsonBody(request)
+        const childId = typeof body?.childId === 'string' ? body.childId.trim() : ''
+        const targetTreeSha = typeof body?.treeSha === 'string' ? body.treeSha.trim() : ''
+        if (!childId || !targetTreeSha) return jsonResponse(200, { ok: false, error: 'childId 和 treeSha 不能为空' })
+        const ledger = lookupContinuationEntry(childId)
+        if (!ledger) return jsonResponse(200, { ok: false, error: '未找到该 ACP 会话记录' })
+        if (activeRuns.has(childId)) {
+          return jsonResponse(200, { ok: false, error: '该会话正在运行，请先停止或等待本轮结束再回滚' })
+        }
+        // T3 rule: reverting must coordinate workspace state with the provider conversation.
+        // ACP agents cannot rewind their own conversation, so rolling the files back to an
+        // older turn would leave the agent talking about code that no longer exists.
+        const mode = typeof body?.mode === 'string' ? body.mode.trim() : ''
+        const checkpoints = Array.isArray(ledger.checkpoints) ? ledger.checkpoints : []
+        const snapshot = checkpoints.find(c => c.treeSha === targetTreeSha) || null
+        if (!snapshot) {
+          return jsonResponse(200, { ok: false, error: '未找到该快照（可能已被清理，仅保留最近 16 条）' })
+        }
+        const latestTurn = Math.max(
+          0,
+          ...checkpoints.map(c => Number(c.turn ?? 0)),
+          Number(ledger.turn ?? 0),
+        )
+        const isCurrentTurnSnapshot = Number(snapshot.turn ?? 0) >= latestTurn
+        const hasProviderConversation = Boolean(ledger.remoteSessionId)
+        if (!isCurrentTurnSnapshot && mode !== 'files-only' && mode !== 'reset-session') {
+          return jsonResponse(200, {
+            ok: false,
+            error: `该快照属于第 ${snapshot.turn ?? '?'} 轮，而会话已进行到第 ${latestTurn} 轮：ACP 引擎无法回退自己的对话，请选择「回滚并重建引擎上下文（推荐）」或「仅回滚文件」。`,
+            needsConfirm: true,
+            needsFilesOnlyConfirm: true,
+            targetTurn: Number(snapshot.turn ?? 0),
+            latestTurn,
+          })
+        }
+        const cwd = ledger.cwd || process.cwd()
+        const includesUntracked = snapshot.includesUntracked !== false && snapshot.snapshotMode !== 'stash'
+        try {
+          const result = restoreGitCheckpoint(cwd, childId, targetTreeSha, { includesUntracked })
+          // Discard the provider conversation so the next turn is rebuilt from the reverted
+          // history via ContextBridge instead of continuing on pre-rollback context.
+          let discardedProviderSession = false
+          if (hasProviderConversation && mode !== 'files-only') {
+            await hibernateWarmSession(childId, 'checkpoint-restore')
+            recordContinuationEntry(childId, {
+              remoteSessionId: '',
+              remoteSessions: {},
+              generation: Number(ledger.generation ?? 1) + 1,
+            })
+            discardedProviderSession = true
+          }
+          recordContinuationEntry(childId, {
+            lastRestoreAt: Date.now(),
+            lastRestore: { targetTreeSha, mode: mode || 'coordinated', ...result },
+          })
+          const untrackedNote = result.preservedUntracked
+            ? '（该快照为仅跟踪文件模式，工作区未跟踪文件已保留未被清理）'
+            : ''
+          return jsonResponse(200, {
+            ok: true,
+            ...result,
+            discardedProviderSession,
+            note: (discardedProviderSession
+              ? '已回滚文件并重建引擎会话：下一轮将基于回滚后的历史重新交接上下文。'
+              : '已回滚文件（模式 files-only）：引擎会保留回滚前的上下文。') + untrackedNote,
+          })
+        } catch (error) {
+          return jsonResponse(200, { ok: false, error: String(error?.message ?? error) })
+        }
+      },
+    },
+    {
+      path: '/api/acp-hub.delete-session',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        const body = await readJsonBody(request)
+        const childId = typeof body?.childId === 'string' ? body.childId.trim() : ''
+        if (!childId) return jsonResponse(200, { ok: false, error: 'missing childId' })
+        try {
+          const result = await deleteAcpSession(ctx, childId)
+          return jsonResponse(200, { ok: true, ...result })
+        } catch (error) {
+          return jsonResponse(200, { ok: false, error: String(error?.message ?? error) })
+        }
+      },
+    },
+    {
+      path: '/api/acp-hub.sync-profile',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async () => {
+        try {
+          const result = syncDesktopModelsToAcpProfile()
+          return jsonResponse(200, { ok: true, ...result })
+        } catch (error) {
+          return jsonResponse(200, { ok: false, error: String(error?.message ?? error) })
+        }
+      },
+    },
+    {
+      path: '/api/acp-hub.quota',
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        const url = new URL(request.url, 'http://acp-hub.invalid')
+        const agentId = (url.searchParams.get('agent') ?? 'antigravity').trim().toLowerCase() || 'antigravity'
+        const forceRefresh = url.searchParams.get('refresh') === '1'
+        if (agentId !== 'antigravity') {
+          return jsonResponse(200, { ok: false, agentId, error: `暂不支持查询 "${agentId}" 的账号额度` })
+        }
+        const spec = agentsMap.get('antigravity')
+        const binary = (spec?.command ? resolveExecutable(spec.command) : null) || resolveExecutable('agy-auto')
+        const env = buildRichEnv(spec?.env || {})
+        const result = await quotaService.queryAntigravityQuota(binary, { forceRefresh, env })
+        return jsonResponse(200, { agentId: 'antigravity', ...result })
       },
     },
   ]
@@ -5346,6 +7586,602 @@ export async function runHostContractSmokeTest() {
     const descIdx = multiSession.events.findIndex(e => e.type === 'subagent/descriptor')
     const turnIdx = multiSession.events.findIndex(e => e.type === 'turn/start')
     assert.ok(descIdx >= 0 && turnIdx > descIdx, 'subagent/descriptor must precede turn/start')
+
+    // 8. Grouped model flattening, ContextBridge 6-slot projection + incremental cursor,
+    //    T3 lazy reasoning downgrade, and Cindy pendingSwitch planning
+    const groupedFlat = flattenModelConfigOptions([
+      {
+        group: 'deepseek-account',
+        name: 'DeepSeek Account',
+        options: [
+          { value: '["deepseek-account","deepseek-flash"]', name: 'DeepSeek-V4.1-Flash' },
+          { value: '["deepseek-account","deepseek-v4-pro"]', name: 'DeepSeek-V4-Pro' },
+        ],
+      },
+      { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+    ])
+    assert.equal(groupedFlat.length, 3)
+    assert.equal(groupedFlat[0].group, 'deepseek-account')
+    assert.equal(groupedFlat[0].groupName, 'DeepSeek Account')
+    assert.equal(groupedFlat[2].value, 'gemini-4-carbon')
+
+    const bridgeEvents = [
+      { seq: 1, type: 'user/message', data: { content: [{ type: 'text', text: 'Inspect src/app.ts and fix bug' }] } },
+      { seq: 2, type: 'tool/call', data: { name: 'read', arguments: JSON.stringify({ file_path: 'src/app.ts' }) } },
+      { seq: 3, type: 'tool/result', data: { message: { content: [{ type: 'text', text: 'Found NPE at line 42' }], isError: false } } },
+      { seq: 4, type: 'assistant/message', data: { message: { content: [{ type: 'reasoning', text: 'secret chain of thought' }, { type: 'text', text: 'Fixed NPE in src/app.ts.' }] } } },
+      { seq: 5, type: 'user/message', data: { content: [{ type: 'text', text: 'Now add unit tests' }] } },
+    ]
+    const fullBridge = buildContextBridge(bridgeEvents, 0, 20_000)
+    assert.equal(fullBridge.hasContent, true)
+    assert.equal(fullBridge.throughSeq, 5)
+    assert.ok(fullBridge.bridge.keyFiles.some(f => f.includes('src/app.ts')))
+    const renderedBridge = formatContextBridgePrefix(fullBridge.bridge, { fromEngine: 'antigravity', toEngine: 'dsh-acp' })
+    assert.ok(renderedBridge.includes('ACP_HUB_CONTEXT_BRIDGE_BEGIN'))
+    assert.ok(!renderedBridge.includes('secret chain of thought'), 'reasoning must not leak into ContextBridge')
+
+    const deltaBridge = buildContextBridge(bridgeEvents, 4, 20_000)
+    assert.equal(deltaBridge.bridge.recentTurns.length, 1)
+    assert.equal(deltaBridge.bridge.recentTurns[0].text, 'Now add unit tests')
+
+    const setCalls = []
+    const mockAgent = {
+      async request(method, params) {
+        setCalls.push({ method, params })
+        return {
+          configOptions: [
+            { id: 'model', category: 'model', currentValue: params.value, options: [] },
+            { id: 'thought_level', category: 'thought_level', currentValue: 'high', options: [{ value: 'low' }, { value: 'high' }] },
+          ],
+        }
+      },
+    }
+    const selRes = await applyAcpSelection(
+      {},
+      mockAgent,
+      'sess-1',
+      { model: 'gemini-4-carbon', reasoning: 'xhigh' },
+      [{ id: 'model', category: 'model', currentValue: 'gemini-4-neon', options: [] }],
+    )
+    assert.equal(selRes.effectiveModel, 'gemini-4-carbon')
+    assert.equal(selRes.effectiveReasoning, 'high', 'unsupported xhigh must lazy-downgrade without throwing')
+    assert.equal(setCalls.length, 1, 'must not send unsupported reasoning option over wire')
+
+    // Failing model setConfigOption must fall back to initial currentValue rather than lying
+    const failModelAgent = {
+      async request() {
+        throw new Error('model not allowed')
+      },
+    }
+    const failSelRes = await applyAcpSelection(
+      {},
+      failModelAgent,
+      'sess-fail',
+      { model: 'non-existent-model' },
+      [{ id: 'model', category: 'model', currentValue: 'gemini-4-neon', options: [] }],
+    )
+    assert.equal(failSelRes.effectiveModel, 'gemini-4-neon', 'failed setConfigOption must report actual currentValue')
+
+    // 0-based SessionSeq & maxSeq cutoff & most-recent 8 keyFiles
+    const zeroBasedEvents = [
+      { seq: 0, type: 'user/message', data: { content: [{ type: 'text', text: 'Turn 0 prompt' }] } },
+      { seq: 1, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Turn 0 reply' }] } } },
+      { seq: 2, type: 'user/message', data: { content: [{ type: 'text', text: 'Turn 1 prompt (already appended)' }] } },
+    ]
+    const cutoffBridge = buildContextBridge(zeroBasedEvents, -1, 20_000, 1)
+    assert.equal(cutoffBridge.bridge.recentTurns.length, 2, 'maxSeq=1 must exclude seq=2 current turn prompt')
+    assert.equal(cutoffBridge.throughSeq, 1)
+    const afterZeroBridge = buildContextBridge(zeroBasedEvents, 0, 20_000, 1)
+    assert.equal(afterZeroBridge.bridge.recentTurns.length, 1, 'fromSeq=0 must skip seq=0 event')
+    assert.equal(afterZeroBridge.bridge.recentTurns[0].text, 'Turn 0 reply')
+
+    const parsedWinCmd = parseCommandLine('C:\\Users\\Li\\agy.exe acp --flag')
+    assert.equal(parsedWinCmd.command, 'C:\\Users\\Li\\agy.exe')
+    assert.deepEqual(parsedWinCmd.args, ['acp', '--flag'])
+
+    const testAgentsMap = new Map([
+      ['antigravity', { id: 'antigravity', name: 'Antigravity', enabled: true, model: 'gemini-4-neon' }],
+      ['dsh-acp', { id: 'dsh-acp', name: 'DSH-ACP', enabled: true, model: '["deepseek-account","deepseek-flash"]' }],
+      ['disabled-agent', { id: 'disabled-agent', name: 'Disabled', enabled: false }],
+    ])
+    const crossPlan = planSessionRouteSwitch(
+      {
+        agentId: 'antigravity',
+        model: 'gemini-4-neon',
+        generation: 2,
+        pendingSwitch: { agentId: 'dsh-acp', model: '["qwen-token-plan","qwen4-max"]', reasoning: 'high' },
+      },
+      'antigravity',
+      testAgentsMap.get('antigravity'),
+      testAgentsMap,
+    )
+    assert.equal(crossPlan.isCrossEngine, true)
+    assert.equal(crossPlan.targetAgentKey, 'dsh-acp')
+    assert.equal(crossPlan.nextGeneration, 3)
+    assert.throws(() => planSessionRouteSwitch(
+      { agentId: 'antigravity', pendingSwitch: { agentId: 'disabled-agent', model: '' } },
+      'antigravity',
+      testAgentsMap.get('antigravity'),
+      testAgentsMap,
+    ), /已停用/)
+
+    // 9. P1: Herdr 5-state machine precedence & transitions (+ `unknown` when unobservable)
+    assert.equal(deriveHerdrSessionStatus('c1', null, { unseenDone: true, turn: 1, lastStopReason: 'completed' }, false), 'done')
+    assert.equal(deriveHerdrSessionStatus('c1', null, { unseenDone: true }, true), 'blocked', 'pending permission outranks done')
+    assert.equal(
+      deriveHerdrSessionStatus('c1', { status: 'blocked' }, null, false),
+      'blocked',
+    )
+    assert.equal(deriveHerdrSessionStatus('c1', { status: 'working' }, { unseenDone: true }, false), 'working')
+    assert.equal(deriveHerdrSessionStatus('c1', null, { lastStopReason: 'error', unseenError: true, turn: 1 }, false), 'error')
+    assert.equal(deriveHerdrSessionStatus('c1', null, { lastStopReason: 'error', unseenError: false, turn: 1 }, false), 'idle')
+    assert.equal(deriveHerdrSessionStatus('c1', null, { lastStopReason: 'completed', turn: 2 }, false), 'idle')
+    // Unobservable states must NOT be reported as idle.
+    assert.equal(deriveHerdrSessionStatus('c1', null, null, false), 'unknown', 'no ledger record => unknown')
+    assert.equal(deriveHerdrSessionStatus('c1', null, { turn: 0 }, false), 'unknown', 'never ran a turn => unknown')
+    assert.equal(deriveHerdrSessionStatus('c1', null, { turn: 1 }, false), 'unknown', 'turn recorded but never settled => unknown')
+
+    // 10. P1: Hidden Git Ref checkpoints operate without touching the user's real index or branch
+    const repoDir = join(scratch, 'checkpoint-repo')
+    mkdirSync(repoDir, { recursive: true })
+    const gitBinForTest = resolveGitBinary()
+    // The DSH sandbox blocks piped child stdio (EPERM) in some shells; detect that and
+    // assert graceful degradation instead of pretending the checkpoint path ran.
+    const canSpawnGit = (() => {
+      if (!gitBinForTest) return false
+      try {
+        runGitSync(gitBinForTest, ['--version'], repoDir)
+        return true
+      } catch {
+        return false
+      }
+    })()
+    if (!canSpawnGit) {
+      // Graceful degradation: an unavailable/unspawnable git must yield null, never throw.
+      assert.equal(captureGitCheckpoint(repoDir, 'session-acp-cp-test', 1, 'pre'), null)
+      assert.throws(
+        () => restoreGitCheckpoint(repoDir, 'session-acp-cp-test', 'f'.repeat(40)),
+        /回滚失败|未找到 git|无效/,
+        'restore must fail loudly with a meaningful message when git cannot run',
+      )
+    } else {
+      const gitIn = (args) => runGitSync(gitBinForTest, args, repoDir)
+      gitIn(['init', '-q'])
+      gitIn(['config', 'user.email', 'test@local'])
+      gitIn(['config', 'user.name', 'test'])
+      writeFileSync(join(repoDir, 'a.txt'), 'v1\n', 'utf8')
+      gitIn(['add', '-A'])
+      gitIn(['commit', '-q', '-m', 'init'])
+      const headBefore = gitIn(['rev-parse', 'HEAD'])
+      const branchBefore = gitIn(['rev-parse', '--abbrev-ref', 'HEAD'])
+
+      const pre = captureGitCheckpoint(repoDir, 'session-acp-cp-test', 1, 'pre')
+      assert.ok(pre && pre.treeSha, 'pre checkpoint must capture a tree')
+
+      writeFileSync(join(repoDir, 'a.txt'), 'v2 changed\n', 'utf8')
+      writeFileSync(join(repoDir, 'b.txt'), 'new file\n', 'utf8')
+
+      const post = captureGitCheckpoint(repoDir, 'session-acp-cp-test', 1, 'post')
+      assert.ok(post && post.treeSha, 'post checkpoint must capture a tree')
+      assert.notEqual(pre.treeSha, post.treeSha)
+
+      const diff = summarizeGitCheckpointDiff(repoDir, pre.treeSha, post.treeSha)
+      assert.equal(diff.changed, true)
+      assert.ok(diff.files.some(f => f.path === 'a.txt'))
+      assert.ok(diff.files.some(f => f.path === 'b.txt'))
+
+      // The real branch, HEAD, and index must be untouched by checkpointing
+      assert.equal(gitIn(['rev-parse', 'HEAD']), headBefore, 'HEAD must not move')
+      assert.equal(gitIn(['rev-parse', '--abbrev-ref', 'HEAD']), branchBefore, 'branch must not change')
+      assert.equal(gitIn(['status', '--porcelain']).includes('?? '), false, 'checkpoint staging must not leave untracked entries in the real index')
+
+      // Restore the pre-turn tree and verify contents roll back + a backup ref exists
+      const restored = restoreGitCheckpoint(repoDir, 'session-acp-cp-test', pre.treeSha, { includesUntracked: true })
+      assert.equal(readFileSync(join(repoDir, 'a.txt'), 'utf8').trim(), 'v1')
+      assert.equal(existsSync(join(repoDir, 'b.txt')), false, 'restore must remove files created after the checkpoint')
+      assert.ok(restored.backupRef.includes('before-restore'))
+
+      // Restore back to `post` (which included untracked `b.txt`) — must NOT wipe `b.txt`
+      restoreGitCheckpoint(repoDir, 'session-acp-cp-test', post.treeSha, { includesUntracked: true })
+      assert.equal(existsSync(join(repoDir, 'b.txt')), true, 'restore with GIT_INDEX_FILE must preserve untracked files that existed in the snapshot')
+
+      // Stash-mode restore (`includesUntracked: false`) must restore tracked `a.txt` without deleting untracked `b.txt`
+      const stashRestore = restoreGitCheckpoint(repoDir, 'session-acp-cp-test', pre.treeSha, { includesUntracked: false })
+      assert.equal(stashRestore.preservedUntracked, true)
+      assert.equal(readFileSync(join(repoDir, 'a.txt'), 'utf8').trim(), 'v1')
+      assert.equal(existsSync(join(repoDir, 'b.txt')), true, 'tracked-only restore must never run git clean and wipe untracked files')
+
+      // Hidden refs live under refs/dsh-acp-hub/ and never pollute refs/heads/
+      const refList = gitIn(['for-each-ref', '--format=%(refname)', 'refs/dsh-acp-hub'])
+      assert.ok(refList.includes('refs/dsh-acp-hub/checkpoints/'), 'checkpoints must use hidden refs namespace')
+      const branchRefs = gitIn(['for-each-ref', '--format=%(refname)', 'refs/heads'])
+      assert.equal(branchRefs.split(/\r?\n/).filter(Boolean).length, 1, 'only the original branch may exist')
+    }
+
+    // 10b. Deterministic checkpoint-service contract (runs even in sandboxes where real git cannot spawn):
+    //      verifies disposable index lives inside resolvedGitDir (not os.tmpdir) and clean -fd safety.
+    const mockRepoDir = join(scratch, 'mock-cp-repo')
+    const mockGitDir = join(mockRepoDir, '.git')
+    mkdirSync(mockGitDir, { recursive: true })
+    writeFileSync(join(mockGitDir, 'index'), 'fake-index', 'utf8')
+    const recordedGitCalls = []
+    const treeA = '1'.repeat(40)
+    const commitA = '2'.repeat(40)
+    const mockCpSvc = createCheckpointService(
+      () => 'mock-git',
+      () => {},
+      (_bin, args, _cwd, extraEnv = {}) => {
+        recordedGitCalls.push({ args, extraEnv })
+        if (args[0] === 'rev-parse' && args[1] === '--git-dir') return '.git'
+        if (args[0] === 'write-tree') return treeA
+        if (args[0] === 'commit-tree') return commitA
+        return ''
+      },
+    )
+    const mockPre = mockCpSvc.captureGitCheckpoint(mockRepoDir, 'session-acp-mock', 1, 'pre')
+    assert.equal(mockPre?.snapshotMode, 'index')
+    assert.equal(mockPre?.includesUntracked, true)
+    const addCall = recordedGitCalls.find(c => c.args.includes('add'))
+    assert.ok(addCall?.extraEnv?.GIT_INDEX_FILE?.startsWith(mockGitDir), 'temp index must live inside resolvedGitDir, not os.tmpdir()')
+    assert.ok(addCall?.args.includes('core.safecrlf=false'), 'git add must silence CRLF warning chatter')
+
+    recordedGitCalls.length = 0
+    const mockIdxRestore = mockCpSvc.restoreGitCheckpoint(mockRepoDir, 'session-acp-mock', treeA, { includesUntracked: true })
+    assert.equal(mockIdxRestore.preservedUntracked, false)
+    const readTreeCall = recordedGitCalls.find(c => c.args[0] === 'read-tree')
+    const cleanCall = recordedGitCalls.find(c => c.args[0] === 'clean')
+    assert.ok(readTreeCall?.extraEnv?.GIT_INDEX_FILE?.startsWith(mockGitDir), 'restore temp index must live inside resolvedGitDir')
+    assert.equal(cleanCall?.extraEnv?.GIT_INDEX_FILE, readTreeCall?.extraEnv?.GIT_INDEX_FILE, 'git clean -fd must use the same GIT_INDEX_FILE as read-tree')
+
+    recordedGitCalls.length = 0
+    const mockStashRestore = mockCpSvc.restoreGitCheckpoint(mockRepoDir, 'session-acp-mock', treeA, { includesUntracked: false })
+    assert.equal(mockStashRestore.preservedUntracked, true)
+    assert.equal(recordedGitCalls.some(c => c.args[0] === 'clean'), false, 'tracked-only restore must NEVER invoke git clean')
+
+    // Tracked-only snapshots are blind to new files. The diff must say so instead of
+    // claiming "no files changed" when the work happened in untracked files.
+    const partialSame = summarizeGitCheckpointDiff(mockRepoDir, treeA, treeA, { untrackedExcluded: true })
+    assert.equal(partialSame.changed, false)
+    assert.equal(partialSame.partial, true)
+    assert.match(partialSame.stat, /未跟踪/)
+    const plainSame = summarizeGitCheckpointDiff(mockRepoDir, treeA, treeA)
+    assert.equal(plainSame.partial, undefined)
+    assert.equal(plainSame.stat, '无文件变更')
+
+    // 11. A freshly created standalone session carries NO synthetic events: the first real
+    //     turn must come from `followup` (real user+assistant events through AcpMirrorStream).
+    //     A hand-written welcome turn is rejected by the DSH projection: it renders the user
+    //     line but no assistant body ("只有标题，下面空白").
+    const blankSession = createMemorySession('session-acp-blank')
+    assert.equal(blankSession.events.length, 0, 'create-session must not seed fake events')
+    assert.equal(computeNextTurnAndRepairOpenTail(blankSession, 0), 1,
+      'the first real prompt on a fresh standalone session must be turn 1')
+
+    let permResolvedWith = null
+    pendingPermissionEntries('session-acp-perm-test').set('req-1', {
+      requestId: 'req-1',
+      childId: 'session-acp-perm-test',
+      agentId: 'dsh-acp',
+      toolTitle: 'Write file',
+      toolKind: 'edit',
+      options: [
+        { optionId: 'opt-allow', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'opt-reject', name: 'Reject', kind: 'reject_once' },
+      ],
+      createdAt: Date.now(),
+      timer: null,
+      resolve: (value) => { permResolvedWith = value },
+    })
+    activeRuns.set('session-acp-perm-test', { childId: 'session-acp-perm-test', status: 'blocked' })
+    assert.equal(hasPendingPermission('session-acp-perm-test'), true)
+    assert.equal(resolvePendingPermission('session-acp-perm-test', { optionId: 'opt-allow' }), true)
+    assert.deepEqual(permResolvedWith, { outcome: { outcome: 'selected', optionId: 'opt-allow' } })
+    assert.equal(hasPendingPermission('session-acp-perm-test'), false)
+    assert.equal(activeRuns.get('session-acp-perm-test').status, 'working')
+    activeRuns.delete('session-acp-perm-test')
+    assert.equal(resolvePendingPermission('session-acp-does-not-exist', { optionId: 'x' }), false)
+
+    // 12. P1: parallel approvals on one session must not overwrite each other
+    const resolvedParallel = []
+    const bucket = pendingPermissionEntries('session-acp-parallel')
+    for (const rid of ['r1', 'r2', 'r3']) {
+      bucket.set(rid, {
+        requestId: rid,
+        childId: 'session-acp-parallel',
+        options: [{ optionId: `opt-${rid}`, kind: 'allow_once' }],
+        timer: null,
+        resolve: (v) => resolvedParallel.push({ rid, v }),
+      })
+    }
+    assert.equal(bucket.size, 3, 'three parallel approvals must coexist')
+    activeRuns.set('session-acp-parallel', { childId: 'session-acp-parallel', status: 'blocked' })
+    resolvePendingPermission('session-acp-parallel', { requestId: 'r2', optionId: 'opt-r2' })
+    assert.equal(resolvedParallel.length, 1)
+    assert.equal(resolvedParallel[0].rid, 'r2', 'explicit requestId must resolve exactly that request')
+    assert.equal(bucket.size, 2)
+    assert.equal(activeRuns.get('session-acp-parallel').status, 'blocked', 'still blocked while other approvals pending')
+    // Teardown path resolves whatever is left without leaking
+    assert.equal(cancelAllPendingPermissions('session-acp-parallel'), 2)
+    assert.equal(hasPendingPermission('session-acp-parallel'), false)
+    assert.equal(activeRuns.get('session-acp-parallel').status, 'working')
+    activeRuns.delete('session-acp-parallel')
+    assert.equal(cancelAllPendingPermissions('session-acp-never-pending'), 0)
+
+    // 13. P1: YAML profile sync must not swallow neighbouring patch ops or nested ids
+    const profileRoot = join(scratch, 'profile-sync')
+    mkdirSync(join(profileRoot, 'profiles', 'desktop'), { recursive: true })
+    mkdirSync(join(profileRoot, 'profiles', 'acp'), { recursive: true })
+    const desktopYml = [
+      '# desktop patch',
+      '- override:',
+      '  id: llm-pi-ai   # trailing comment must be tolerated',
+      '  config:',
+      '    providers:',
+      '      google:',
+      '        apiKey: A',
+      '- override:',
+      '  id: llm-deepseek',
+      '  config:',
+      '    model: deepseek-v4-pro',
+      '- override:',
+      '  id: llm-unrelated',
+      '  config:',
+      '    keep: true',
+    ].join('\n')
+    const acpYml = [
+      '# acp patch',
+      '- override:',
+      '  id: llm-pi-ai',
+      '  config:',
+      '    providers:',
+      '      google:',
+      '        apiKey: OLD',
+      '- remove:',
+      '  id: llm-obsolete',
+      '- override:',
+      '  id: llm-unrelated',
+      '  config:',
+      '    keep: true',
+    ].join('\n')
+    writeFileSync(join(profileRoot, 'profiles', 'desktop', 'cordis.patch.yml'), desktopYml, 'utf8')
+    writeFileSync(join(profileRoot, 'profiles', 'acp', 'cordis.patch.yml'), acpYml, 'utf8')
+    const syncRes = syncDesktopModelsToAcpProfile(profileRoot)
+    assert.equal(syncRes.synced, true, 'llm-pi-ai must be found despite a trailing YAML comment')
+    const rewrittenAcp = readFileSync(join(profileRoot, 'profiles', 'acp', 'cordis.patch.yml'), 'utf8')
+    assert.ok(rewrittenAcp.includes('apiKey: A'), 'desktop model config must be copied in')
+    assert.ok(!rewrittenAcp.includes('apiKey: OLD'), 'stale acp value must be replaced')
+    assert.ok(rewrittenAcp.includes('- remove:') && rewrittenAcp.includes('llm-obsolete'),
+      'neighbouring - remove: item must survive, not be swallowed')
+    assert.ok(rewrittenAcp.includes('llm-deepseek'), 'missing target must be appended from desktop')
+    assert.ok(rewrittenAcp.includes('llm-unrelated'), 'unrelated rows must be preserved')
+    assert.ok(rewrittenAcp.startsWith('# acp patch'), 'file preamble comment must be preserved')
+    // A second run must be a no-op (idempotent)
+    const secondRun = syncDesktopModelsToAcpProfile(profileRoot)
+    assert.equal(secondRun.changed, false, 'sync must be idempotent')
+
+    // 13b. Real DSH shorthand patch format (`- id: llm-pi-ai` on column 0, no `- override:` wrapper)
+    const shorthandRoot = join(scratch, 'profile-sync-shorthand')
+    mkdirSync(join(shorthandRoot, 'profiles', 'desktop'), { recursive: true })
+    mkdirSync(join(shorthandRoot, 'profiles', 'acp'), { recursive: true })
+    writeFileSync(join(shorthandRoot, 'profiles', 'desktop', 'cordis.patch.yml'), [
+      '- id: ui-chat',
+      '  name: "@deepseek-ai/dsh-client-ui-chat"',
+      '- id: llm-pi-ai',
+      '  name: "@deepseek-ai/dsh-llm-pi-ai"',
+      '  config:',
+      '    providers:',
+      '      google:',
+      '        apiKeyEnv: GEMINI_API_KEY_NEW',
+      '# desktop-only trailing comment',
+      '- id: llm-deepseek',
+      '  name: "@deepseek-ai/dsh-llm-deepseek-api-key"',
+      '  config:',
+      '    models: [deepseek-v4]',
+    ].join('\n'), 'utf8')
+    writeFileSync(join(shorthandRoot, 'profiles', 'acp', 'cordis.patch.yml'), [
+      '- id: acp',
+      '  config:',
+      '    model: deepseek-flash',
+      '# keep this acp header comment',
+      '- id: llm-pi-ai',
+      '  name: "@deepseek-ai/dsh-llm-pi-ai"',
+      '  config:',
+      '    providers:',
+      '      google:',
+      '        apiKeyEnv: GEMINI_API_KEY_OLD',
+    ].join('\n'), 'utf8')
+    const shortRes = syncDesktopModelsToAcpProfile(shorthandRoot)
+    assert.equal(shortRes.synced, true, 'shorthand `- id: llm-pi-ai` format must sync')
+    assert.equal(shortRes.changed, true)
+    assert.deepEqual(shortRes.syncedIds, ['llm-pi-ai', 'llm-deepseek'])
+    const rewrittenShort = readFileSync(join(shorthandRoot, 'profiles', 'acp', 'cordis.patch.yml'), 'utf8')
+    assert.ok(rewrittenShort.includes('GEMINI_API_KEY_NEW'))
+    assert.ok(!rewrittenShort.includes('GEMINI_API_KEY_OLD'))
+    assert.ok(rewrittenShort.includes('deepseek-v4'), 'missing llm-deepseek must be appended')
+    assert.ok(rewrittenShort.includes('# keep this acp header comment'), 'acp header comment must survive')
+    assert.ok(!rewrittenShort.includes('# desktop-only trailing comment'), 'desktop trailing comment must not bleed into acp')
+    assert.equal(syncDesktopModelsToAcpProfile(shorthandRoot).changed, false, 'shorthand sync must be idempotent')
+
+    // 13c. Antigravity official CLI `/usage` JSON + TSV parsing, TTL caching, in-flight dedupe, stale fallback
+    const sampleAgyJson = JSON.stringify({
+      status: 'SUCCESS',
+      response: 'Gemini Models\tWeekly Limit Remaining\t57%\t2026-12-01T03:20:24Z\nGemini Models\tFive Hour Limit Remaining\t54%\t2026-11-25T14:22:19Z\n',
+      command: {
+        name: 'usage',
+        data: {
+          description: 'Shared 5h and weekly limits.',
+          groups: [
+            {
+              name: 'Gemini Models',
+              description: 'Gemini 4 Neon, Carbon',
+              buckets: [
+                { id: 'gemini-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remaining_fraction: 0.5682, reset_time: '2026-12-01T03:20:24Z' },
+                { id: 'gemini-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: 0.541, reset_time: '2026-11-25T14:22:19Z' },
+              ],
+            },
+            {
+              name: 'Claude and GPT models',
+              buckets: [
+                { id: 'claude-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: 1, reset_time: '2026-11-25T17:27:02Z' },
+              ],
+            },
+          ],
+        },
+      },
+    })
+    const parsedJsonQuota = parseAntigravityQuotaOutput(sampleAgyJson)
+    assert.equal(parsedJsonQuota?.groups.length, 2)
+    assert.equal(parsedJsonQuota.groups[0].buckets[0].window, '5h', '5h bucket must sort ahead of weekly')
+    assert.equal(parsedJsonQuota.groups[0].buckets[0].remainingPercent, 54)
+    assert.equal(parsedJsonQuota.groups[0].buckets[1].remainingPercent, 57)
+
+    const parsedTsvQuota = parseAntigravityQuotaOutput(
+      'Gemini Models\tWeekly Limit Remaining\t42%\t2026-12-01T03:20:24Z\nGemini Models\tFive Hour Limit Remaining\t18%\t2026-11-25T14:22:19Z\n',
+    )
+    assert.equal(parsedTsvQuota?.groups[0]?.buckets.length, 2)
+    assert.equal(parsedTsvQuota.groups[0].buckets.find(b => b.window === '5h')?.remainingPercent, 18)
+
+    // Real T3 Antigravity CLI shape: JSON envelope WITHOUT `command.data.groups`,
+    // carrying the quota table as a tab-separated `response` string.
+    const parsedResponseTsv = parseAntigravityQuotaOutput(JSON.stringify({
+      conversation_id: '',
+      status: 'SUCCESS',
+      response: 'Gemini Models\tWeekly Limit Remaining\t56%\t2026-12-01T03:20:24Z\n'
+        + 'Gemini Models\tFive Hour Limit Remaining\t52%\t2026-11-25T14:22:19Z\n'
+        + 'Claude and GPT models\tWeekly Limit Remaining\t99%\t2026-11-30T09:28:41Z\n'
+        + 'Claude and GPT models\tFive Hour Limit Remaining\t100%\t2026-11-25T17:57:25Z\n',
+      command: { name: 'usage' },
+    }))
+    assert.equal(parsedResponseTsv?.groups.length, 2)
+    assert.equal(parsedResponseTsv.groups[0].buckets[0].window, '5h')
+    assert.equal(parsedResponseTsv.groups[0].buckets[0].remainingPercent, 52)
+    assert.equal(parsedResponseTsv.groups[1].buckets.find(b => b.window === 'weekly')?.remainingPercent, 99)
+
+    // Forward compatibility: accept a direct `remaining_percent` field when the CLI
+    // switches away from 0..1 `remaining_fraction`.
+    const parsedPctQuota = parseAntigravityQuotaOutput(JSON.stringify({
+      command: {
+        data: {
+          groups: [{
+            name: 'Gemini Models',
+            buckets: [{ id: 'gemini-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_percent: 37 }],
+          }],
+        },
+      },
+    }))
+    assert.equal(parsedPctQuota?.groups[0]?.buckets[0]?.remainingPercent, 37)
+
+    // A non-zero CLI exit can still carry a valid payload on stdout (log-write errors).
+    const salvageSvc = createQuotaService({
+      runCli: async () => {
+        const err = new Error('failed to redirect log output')
+        err.stdout = sampleAgyJson
+        throw err
+      },
+    })
+    const salvagedQuota = await salvageSvc.queryAntigravityQuota('agy-mock')
+    assert.equal(salvagedQuota.ok, true, 'valid stdout must survive a non-zero CLI exit')
+    assert.equal(salvagedQuota.recovered, true)
+    assert.equal(salvagedQuota.groups.length, 2)
+    assert.ok(salvagedQuota.warning.includes('log output'))
+
+    let cliCallCount = 0
+    let failNextCli = false
+    const testQuotaSvc = createQuotaService({
+      ttlMs: 60_000,
+      runCli: async () => {
+        cliCallCount += 1
+        await new Promise(res => setTimeout(res, 15))
+        if (failNextCli) throw new Error('network timeout')
+        return { stdout: sampleAgyJson, stderr: '' }
+      },
+    })
+    const [q1, q2] = await Promise.all([
+      testQuotaSvc.queryAntigravityQuota('agy-mock'),
+      testQuotaSvc.queryAntigravityQuota('agy-mock'),
+    ])
+    assert.equal(cliCallCount, 1, 'concurrent quota probes must coalesce into a single CLI spawn')
+    assert.equal(q1.ok, true)
+    assert.equal(q2.groups.length, 2)
+    const qCached = await testQuotaSvc.queryAntigravityQuota('agy-mock')
+    assert.equal(cliCallCount, 1, 'TTL cache must avoid re-spawning CLI')
+    assert.equal(qCached.cached, true)
+    failNextCli = true
+    const qStale = await testQuotaSvc.queryAntigravityQuota('agy-mock', { forceRefresh: true })
+    assert.equal(cliCallCount, 2)
+    assert.equal(qStale.ok, true, 'failed refresh must retain last good quota bars')
+    assert.equal(qStale.stale, true)
+    assert.ok(qStale.error.includes('network timeout'))
+
+    // 14. Auto-title derivation, SSE hub pub/sub, and main-session -> ACP ContextBridge handoff
+    assert.equal(deriveSessionTitleFromPrompt('   修复输入框TDZ报错。然后再检查一下布局  '), '修复输入框TDZ报错')
+    assert.equal(deriveSessionTitleFromPrompt('   ', '默认标题'), '默认标题')
+    const titledSession = createMemorySession('session-acp-title-test')
+    const committedTitle = applySessionAutoTitle({}, titledSession, '帮我排查登录接口 500 错误')
+    assert.equal(committedTitle, '帮我排查登录接口 500 错误')
+    assert.ok(titledSession.events.some(e => e.type === 'session/title' && e.payload?.title === '帮我排查登录接口 500 错误'))
+
+    const receivedSse = []
+    const unsubSse = subscribeHubEvents(ev => receivedSse.push(ev))
+    emitHubEvent('session', { childId: 'session-acp-sse-1' })
+    assert.equal(receivedSse.length, 1)
+    assert.equal(receivedSse[0].childId, 'session-acp-sse-1')
+    unsubSse()
+    emitHubEvent('session', { childId: 'session-acp-sse-2' })
+    assert.equal(receivedSse.length, 1, 'unsubscribed SSE listener must not receive further events')
+
+    const sourceMainSession = {
+      id: 'session-main-handoff-1',
+      header: { id: 'session-main-handoff-1', cwd: scratch },
+      snapshotEvents: () => [
+        { seq: 1, type: 'user/message', data: { content: [{ type: 'text', text: '分析 dsh-acp-hub 的 SSE 方案' }] } },
+        { seq: 2, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已确认 http-bridge 支持 ReadableStream 流式推送。' }] } } },
+      ],
+    }
+    const createdMockSessions = new Map([[sourceMainSession.id, sourceMainSession]])
+    let capturedHandoffRun = null
+    const mockHandoffCtx = {
+      sessions: {
+        get: id => createdMockSessions.get(id),
+        prepare: (id, opts) => {
+          const s = createMemorySession(id)
+          s.header = { ...s.header, ...(opts?.meta || {}) }
+          createdMockSessions.set(id, s)
+          return s
+        },
+        enter() {},
+        announce() {},
+        async flush() {},
+      },
+      get(svc) {
+        if (svc === 'agentPresets') return { async resolve() { return { id: 'standard' } } }
+        return undefined
+      },
+    }
+    const handoffAgents = new Map([
+      ['antigravity', { id: 'antigravity', name: 'Google Antigravity', enabled: true, command: binPath, args: [], model: 'gemini-4-neon' }],
+    ])
+    const prevDshHome = process.env.DSH_HOME
+    process.env.DSH_HOME = join(scratch, 'dsh-home-test')
+    try {
+      const handoffOut = await handoffSessionToAcp(mockHandoffCtx, handoffAgents, {
+        sourceSessionId: sourceMainSession.id,
+        agentId: 'antigravity',
+        prompt: '继续落地 SSE 推送',
+        runAcpFn: async (_p, _c, spec, rawPrompt, agentKey, toolName, opts) => {
+          capturedHandoffRun = { spec, rawPrompt, agentKey, toolName, opts }
+          return { childId: opts.resumeChildId, agentId: agentKey, model: spec.model, reasoning: '', round: 1 }
+        },
+      })
+      assert.equal(handoffOut.hasBridge, true, 'handoff must extract ContextBridge from main DSH session')
+      assert.equal(handoffOut.bridgedTurns, 2)
+      assert.ok(capturedHandoffRun?.opts?.initialBridge?.hasContent)
+      assert.equal(capturedHandoffRun.rawPrompt, '继续落地 SSE 推送')
+      assert.equal(createdMockSessions.get(handoffOut.childId)?.header?.agentPreset, 'standard', 'handed-off session must carry default agentPreset')
+    } finally {
+      if (prevDshHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = prevDshHome
+    }
   } finally {
     rmSync(scratch, { recursive: true, force: true })
   }

@@ -13,9 +13,14 @@ window.__ModuleLoader__.load({
     const registeredToolViews = new Set()
 
     const PANEL_ID = 'acp-hub-settings'
+    const ACP_RIGHT_TAB_ID = 'dsh-acp-hub:console'
+    const ACP_RIGHT_TAB_KIND = 'acp-hub-console'
     const NS = 'acpHub'
     const API_STATE = '/api/acp-hub.state'
     const API_SESSION = '/api/acp-hub.session'
+    const API_CREATE_SESSION = '/api/acp-hub.create-session'
+    const API_SET_SESSION_ROUTE = '/api/acp-hub.set-session-route'
+    const API_UNIFIED_CATALOG = '/api/acp-hub.unified-catalog'
     const API_FOLLOWUP = '/api/acp-hub.followup'
     const API_OPEN_SOURCE = '/api/acp-hub.open-source'
     const API_PRESETS = '/api/acp-hub.presets'
@@ -26,9 +31,31 @@ window.__ModuleLoader__.load({
     const API_TOGGLE_AGENT = '/api/acp-hub.toggle-agent'
     const API_REMOVE_AGENT = '/api/acp-hub.remove-agent'
     const API_CANCEL = '/api/acp-hub.cancel'
+    const API_RESOLVE_PERMISSION = '/api/acp-hub.resolve-permission'
+    const API_ACK_SESSION = '/api/acp-hub.ack-session'
+    const API_HIBERNATE = '/api/acp-hub.hibernate'
+    const API_CHECKPOINTS = '/api/acp-hub.checkpoints'
+    const API_RESTORE_CHECKPOINT = '/api/acp-hub.restore-checkpoint'
+    const API_SYNC_PROFILE = '/api/acp-hub.sync-profile'
+    const API_QUOTA = '/api/acp-hub.quota'
+    const API_DEBUG_COMPOSER = '/api/acp-hub.debug-composer'
+    const API_EVENTS = '/api/acp-hub.events'
+    const API_HANDOFF = '/api/acp-hub.handoff'
+    const API_DELETE_SESSION = '/api/acp-hub.delete-session'
+
+    const SESSION_STATUS_META = {
+      working: { label: '运行中', cls: 'acpStWorking' },
+      blocked: { label: '待审批', cls: 'acpStBlocked' },
+      done: { label: '已完成', cls: 'acpStDone' },
+      error: { label: '已出错', cls: 'acpStError' },
+      idle: { label: '空闲', cls: 'acpStIdle' },
+      unknown: { label: '未知', cls: 'acpStIdle' },
+    }
 
     const PRESET_KEYS = [
       'delegate_acp',
+      'antigravity',
+      'dsh-acp',
       'zcode',
       'minimax',
       'codebuddy',
@@ -70,6 +97,15 @@ window.__ModuleLoader__.load({
       '.acpHubRowId{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary))}',
       '.acpHubRowMeta{display:flex;align-items:center;gap:5px;font-size:11px;line-height:15px;color:var(--dsw-alias-label-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
       '.acpHubDot{width:6px;height:6px;border-radius:50%;flex:none;background:var(--dsw-alias-state-success-primary, #10b981)}',
+      '.acpHubRowSelect{max-width:130px;padding:2px 4px;border-radius:5px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-secondary);font:inherit;font-size:10.5px;cursor:pointer}',
+      '.acpDraftRow{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:8px 0}',
+      '.acpDraftLabel{flex:none;width:56px;font-size:11.5px;font-weight:600;color:var(--dsw-alias-label-secondary)}',
+      '.acpDraftSeg{display:inline-flex;border:1px solid var(--dsw-alias-border-l2);border-radius:7px;overflow:hidden}',
+      '.acpDraftSegBtn{border:none;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-secondary);font:inherit;font-size:11.5px;padding:4px 12px;cursor:pointer}',
+      '.acpDraftSegBtn+.acpDraftSegBtn{border-left:1px solid var(--dsw-alias-border-l2)}',
+      '.acpDraftSegOn{background:var(--dsw-alias-state-business-primary, #4176e6);color:#fff;font-weight:600}',
+      '.acpDraftCols{display:grid;grid-template-columns:minmax(120px,1fr) minmax(140px,1.4fr) minmax(100px,1fr);gap:6px;flex:1;min-width:0}',
+      '.acpDraftSelect{width:100%;min-width:0;padding:4px 6px;border-radius:6px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font:inherit;font-size:11.5px;cursor:pointer}',
       '.acpHubDotMuted{background:var(--dsw-alias-state-idle-primary, #9ca3af)}',
       '.acpHubDotWarn{background:var(--dsw-alias-state-error-primary, #ef4444)}',
 
@@ -238,7 +274,7 @@ window.__ModuleLoader__.load({
       '.acpAgentStopBtn:hover{border-color:var(--dsw-alias-state-error-primary, #ef4444);background:var(--dsw-static-red-600-a08, rgba(236,19,19,.06))}',
 
       /* Native-Identical Subagent Composer (`InputBar` Capsule + Read-Only Frame) */
-      '.acpInRoot{display:flex;flex-direction:column;align-items:center;padding:0 var(--dsh-composer-side-clearance, 24px) 4px}',
+      '.acpInRoot{position:relative;display:flex;flex-direction:column;align-items:center;padding:0 var(--dsh-composer-side-clearance, 24px) 4px}',
       '.acpInNotice{box-sizing:border-box;width:100%;max-width:var(--dsh-composer-card-max-width, 800px);margin-bottom:6px;padding:5px 10px;border-radius:var(--dsw-radius-md, 8px);background:var(--dsw-static-red-600-a08, rgba(236,19,19,.06));color:var(--dsw-alias-state-error-primary, #ef4444);font-size:12px;line-height:18px;white-space:pre-wrap}',
       '.acpInCard{box-sizing:border-box;position:relative;display:flex;flex-direction:column;gap:12px;width:100%;max-width:var(--dsh-composer-card-max-width, 800px);padding-top:8px;border:0;--dsw-elevation-stroke-color:var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-panel, 16px);background:var(--dsw-specific-input-major, var(--dsw-alias-bg-base));box-shadow:var(--dsw-elevation-soft, 0 0 0 1px var(--dsw-alias-border-l2), 0 2px 8px rgba(0,0,0,.04));font-size:var(--dsh-content-font-size, 14px);line-height:calc(24px + var(--dsh-content-font-delta, 0px));--dsh-scrollbar-thumb:var(--dsw-alias-scrollbar-bg-l2);--dsh-scrollbar-thumb-hover:var(--dsw-alias-scrollbar-hover-l2)}',
       '.acpInScroll{max-height:var(--dsh-composer-text-max-height, 240px);overflow-y:auto;margin-right:4px}',
@@ -255,7 +291,36 @@ window.__ModuleLoader__.load({
       '.acpInChip:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}',
       '.acpInChipActive{color:var(--dsw-alias-state-business-primary, #4176e6);background:rgba(65,118,230,.1)}',
       '.acpInChipActive:hover:not(:disabled){background:rgba(65,118,230,.15);color:var(--dsw-alias-state-business-primary, #4176e6)}',
-      '.acpInTrailing{display:flex;align-items:center;flex:none;margin-left:auto;gap:12px;min-width:0}',
+      '.acpInTrailing{display:flex;align-items:center;flex:none;margin-left:auto;gap:10px;min-width:0}',
+      '.acpInRouteWrap{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:340px}',
+      '.acpInRoutePicker{min-width:168px;max-width:250px}',
+      '.acpInReasonPicker{min-width:86px;max-width:118px}',
+      '.acpInPendingBar{box-sizing:border-box;width:100%;max-width:var(--dsh-composer-card-max-width, 800px);margin-bottom:6px;padding:6px 11px;border:1px solid rgba(65,118,230,.28);border-radius:var(--dsw-radius-md, 8px);background:rgba(65,118,230,.08);color:var(--dsw-alias-label-primary);font-size:12px;line-height:18px;display:flex;align-items:center;justify-content:space-between;gap:10px}',
+      '.acpInPendingCross{border-color:rgba(217,119,6,.36);background:rgba(217,119,6,.09)}',
+      '.acpInPendingCancel{border:none;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:11.5px;cursor:pointer;padding:2px 6px;border-radius:5px}',
+      '.acpInPendingCancel:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}',
+
+      /* P1: 5-state session badges (Herdr model) */
+      '.acpStBadge{display:inline-flex;align-items:center;gap:4px;padding:0 6px;border-radius:999px;font-size:10.5px;line-height:16px;font-weight:600;white-space:nowrap}',
+      '.acpStWorking{background:rgba(65,118,230,.14);color:var(--dsw-alias-state-business-primary, #4176e6)}',
+      '.acpStBlocked{background:rgba(217,119,6,.18);color:#b45309}',
+      '.acpStDone{background:rgba(16,185,129,.16);color:var(--dsw-alias-state-success-primary, #059669)}',
+      '.acpStError{background:rgba(239,68,68,.16);color:var(--dsw-alias-state-error-primary, #ef4444)}',
+      '.acpStIdle{background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-label-tertiary, #8a8f98)}',
+      '.acpStDot{width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}',
+      '.acpInPermBar{box-sizing:border-box;width:100%;max-width:var(--dsh-composer-card-max-width, 800px);margin-bottom:6px;padding:9px 12px;border:1px solid rgba(217,119,6,.42);border-radius:var(--dsw-radius-md, 8px);background:rgba(217,119,6,.10);color:var(--dsw-alias-label-primary);font-size:12px;line-height:18px}',
+      '.acpInPermHead{display:flex;align-items:center;justify-content:space-between;gap:10px;font-weight:600}',
+      '.acpInPermTool{margin:4px 0 8px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;color:var(--dsw-alias-label-secondary);word-break:break-all}',
+      '.acpInPermActions{display:flex;gap:8px;flex-wrap:wrap}',
+      '.acpInPermBtn{border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font:inherit;font-size:11.5px;padding:3px 11px;border-radius:6px;cursor:pointer}',
+      '.acpInPermBtn:hover{background:var(--dsw-alias-interactive-bg-hover)}',
+      '.acpInPermBtnAllow{border-color:rgba(16,185,129,.5);color:var(--dsw-alias-state-success-primary, #059669);font-weight:600}',
+      '.acpInPermBtnReject{border-color:rgba(239,68,68,.45);color:var(--dsw-alias-state-error-primary, #ef4444)}',
+      '.acpCkPop{position:absolute;right:0;bottom:calc(100% + 8px);z-index:60;width:min(430px, calc(100vw - 32px));max-height:340px;overflow:auto;padding:11px 13px;border:1px solid var(--dsw-alias-border-l2);border-radius:10px;background:var(--dsw-alias-bg-base);box-shadow:0 8px 28px rgba(0,0,0,.16);font-size:12px;line-height:18px}',
+      '.acpCkRow{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:7px 0;border-top:1px solid var(--dsw-alias-border-l1)}',
+      '.acpCkRow:first-of-type{border-top:none}',
+      '.acpCkMeta{color:var(--dsw-alias-label-secondary);font-size:11px}',
+      '.acpCkWarm{display:inline-flex;align-items:center;gap:3px;padding:0 5px;border-radius:999px;font-size:10px;line-height:15px;background:rgba(16,185,129,.14);color:var(--dsw-alias-state-success-primary, #059669)}',
       '.acpInModelCap{max-width:220px;color:var(--dsw-alias-label-secondary);font-size:13px;line-height:20px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
       '.acpInPrimary{display:grid;place-items:center;flex:none;width:34px;height:34px;padding:0;border:none;border-radius:999px;background:var(--dsw-alias-button-info-fill, #3964FE);color:#fff;cursor:pointer;transition:background-color 100ms ease,opacity 100ms ease;transform:translateY(-2px)}',
       '.acpInPrimary:hover:not(:disabled){background:var(--dsw-alias-button-info-hover, #2952e8)}',
@@ -304,6 +369,50 @@ window.__ModuleLoader__.load({
       '.acpCtxRow dt{color:var(--dsw-alias-label-secondary)}',
       '.acpCtxRow dd{margin:0;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-primary)}',
       '.acpCtxSwatch{display:inline-block;margin-right:6px;width:8px;height:8px;border-radius:2px;background:var(--meter-tint);vertical-align:baseline}',
+      /* Native DSH sidebar row decorations, header handoff utility, queued draft & inline approval */
+      '.acpSideIcon{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;flex:none;margin-right:2px}',
+      '.acpSideIcon img{display:block;width:100%;height:100%;object-fit:contain}',
+      '.acpSideTrail{display:inline-flex;align-items:center;gap:4px;flex:none}',
+      '.acpSidePill{display:inline-flex;align-items:center;gap:3px;padding:0 5px;border-radius:999px;font-size:10px;line-height:15px;font-weight:600;white-space:nowrap}',
+      '.acpHdrWrap{position:relative;display:inline-flex;align-items:center}',
+      '.acpHdrBtn{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 9px;border:1px solid var(--dsw-alias-border-l2);border-radius:7px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;font-weight:500;cursor:pointer;white-space:nowrap;transition:background .12s,color .12s,border-color .12s}',
+      '.acpHdrBtn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary);border-color:var(--dsw-static-deepseek-500, #4176e6)}',
+      '.acpHdrBtn:disabled{opacity:.5;cursor:default}',
+      '.acpHdrPop{position:fixed;z-index:2250;width:min(340px, calc(100vw - 24px));padding:12px 14px;border:1px solid var(--dsw-alias-border-l2);border-radius:11px;background:var(--dsw-specific-menu, var(--dsw-alias-bg-base));backdrop-filter:blur(22px) saturate(180%);-webkit-backdrop-filter:blur(22px) saturate(180%);box-shadow:var(--dsw-elevation-prominent, 0 14px 36px rgba(15,23,42,.18));color:var(--dsw-alias-label-primary);font-size:12px;line-height:18px}',
+      '.acpHdrPopHead{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;font-weight:650;font-size:13px}',
+      '.acpHdrPopField{display:flex;flex-direction:column;gap:4px;margin-bottom:8px}',
+      '.acpInQueueBar{box-sizing:border-box;width:100%;max-width:var(--dsh-composer-card-max-width, 800px);margin-bottom:6px;padding:6px 11px;border:1px dashed rgba(65,118,230,.4);border-radius:var(--dsw-radius-md, 8px);background:rgba(65,118,230,.06);color:var(--dsw-alias-label-primary);font-size:12px;line-height:18px;display:flex;align-items:center;justify-content:space-between;gap:10px}',
+      '.acpInQueueText{min-width:0;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+      '.acpCkConfirm{margin-bottom:8px;padding:9px 10px;border:1px solid rgba(217,119,6,.42);border-radius:8px;background:rgba(217,119,6,.08);color:var(--dsw-alias-label-primary);font-size:11.5px;line-height:17px}',
+      '.acpCkConfirmActions{display:flex;gap:6px;flex-wrap:wrap;margin-top:7px}',
+      '.acpAgentPermStrip{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:6px;padding:7px 10px;border:1px solid rgba(217,119,6,.42);border-radius:8px;background:rgba(217,119,6,.09);font-size:11.5px;line-height:16px}',
+      '.acpRailFallback{margin-top:10px;padding:8px 10px;border-top:1px solid var(--dsw-alias-border-l2);font-size:11.5px}',
+      '.acpRailFallback summary{cursor:pointer;font-weight:600;color:var(--dsw-alias-label-secondary);user-select:none}',
+      /* Phase 3: Native Right Sidebar Console & Per-Turn Checkpoint Tail */
+      '.acpRightPane{display:flex;flex-direction:column;gap:10px;padding:12px;height:100%;box-sizing:border-box;overflow-y:auto;color:var(--dsw-alias-label-primary);font-size:12px;line-height:18px}',
+      '.acpRightCard{padding:11px 12px;border:1px solid var(--dsw-alias-border-l2);border-radius:10px;background:var(--dsw-alias-bg-base)}',
+      '.acpRightHead{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;font-weight:650;font-size:12.5px}',
+      '.acpRightRow{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 0;border-top:1px solid var(--dsw-alias-border-l1)}',
+      '.acpRightRow:first-of-type{border-top:none;padding-top:2px}',
+      '.acpRightTitleChip{display:inline-flex;align-items:center;gap:5px;min-width:0}',
+      '.acpQuotaGroup{padding:7px 0;border-top:1px solid var(--dsw-alias-border-l1)}',
+      '.acpQuotaGroup:first-of-type{border-top:none;padding-top:2px}',
+      '.acpQuotaGroupTitle{font-weight:600;font-size:12px;margin-bottom:5px;color:var(--dsw-alias-label-primary)}',
+      '.acpQuotaRow{margin-bottom:6px}',
+      '.acpQuotaRow:last-child{margin-bottom:0}',
+      '.acpQuotaRowTop{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px;margin-bottom:3px}',
+      '.acpQuotaPct{font-weight:650;font-variant-numeric:tabular-nums}',
+      '.acpQuotaBar{height:5px;border-radius:999px;background:var(--dsw-alias-bg-module-platform);overflow:hidden}',
+      '.acpQuotaFill{height:100%;border-radius:999px;transition:width .25s ease}',
+      '.acpQuotaFillOk{background:var(--dsw-static-deepseek-500, #4176e6)}',
+      '.acpQuotaFillWarn{background:#d97706}',
+      '.acpQuotaFillDanger{background:#dc2626}',
+      '.acpQuotaMeta{margin-top:2px;font-size:10.5px;color:var(--dsw-alias-label-tertiary, #8a8f98)}',
+      '.acpTurnTail{margin-top:8px;padding:8px 11px;border:1px solid var(--dsw-alias-border-l2);border-radius:9px;background:var(--dsw-alias-bg-layer-1, var(--dsw-alias-bg-module-platform));font-size:11.5px;line-height:17px;color:var(--dsw-alias-label-secondary)}',
+      '.acpTurnTailHead{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}',
+      '.acpTurnTailFiles{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px}',
+      '.acpTurnFileBtn{display:inline-flex;align-items:center;gap:4px;max-width:260px;padding:1px 7px;border:1px solid var(--dsw-alias-border-l2);border-radius:6px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+      '.acpTurnFileBtn:hover{border-color:var(--dsw-static-deepseek-500, #4176e6);color:var(--dsw-alias-state-business-primary, #4176e6)}',
       '@media (max-width:980px){.acpInspectorSplit{grid-template-columns:minmax(0,1fr)}.acpInspColBody{max-height:none}}',
       '@media (max-width:880px){.acpHubPage{flex-direction:column}.acpHubRail{flex:0 0 auto;width:100%;max-height:38%;border-right:none;border-bottom:1px solid var(--dsw-alias-border-l2)}.acpHubGrid,.acpHubRadioGroup{grid-template-columns:minmax(0,1fr)}}',
     ].join('')
@@ -324,8 +433,18 @@ window.__ModuleLoader__.load({
       return true
     }
 
+    function removeInjectedStyles() {
+      if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return
+      try {
+        const el = document.getElementById('dsh-acp-hub-styles')
+        if (el && el.parentNode) el.parentNode.removeChild(el)
+      } catch {}
+    }
+
     const sessionInfoCache = new Map()
     const MAX_SESSION_INFO_CACHE = 200
+    const draftTextBySession = new Map()
+    const queuedPromptBySession = new Map()
 
     function seedSessionInfoCache(childId, partial) {
       const id = String(childId || '').trim()
@@ -349,9 +468,212 @@ window.__ModuleLoader__.load({
       const response = await fetch(url, { credentials: 'same-origin', ...options })
       const body = await response.json().catch(() => ({}))
       if (!response.ok || body.ok === false) {
-        throw new Error(body.error || `HTTP ${response.status}`)
+        const err = new Error(body.error || `HTTP ${response.status}`)
+        err.body = body
+        err.status = response.status
+        throw err
       }
       return body
+    }
+
+    /* ---------------------------------------------------------------------- */
+    /* Global SSE Live Store & Unified Catalog TTL Cache                      */
+    /* ---------------------------------------------------------------------- */
+
+    const UNIFIED_CATALOG_TTL_MS = 90_000
+    let unifiedCatalogCache = { engines: null, fetchedAt: 0, inflight: null }
+
+    async function fetchUnifiedCatalogCached(force = false) {
+      if (typeof fetch !== 'function') return []
+      const now = Date.now()
+      if (!force && Array.isArray(unifiedCatalogCache.engines) && unifiedCatalogCache.engines.length > 0 && (now - unifiedCatalogCache.fetchedAt) < UNIFIED_CATALOG_TTL_MS) {
+        return unifiedCatalogCache.engines
+      }
+      if (!force && unifiedCatalogCache.inflight) {
+        return await unifiedCatalogCache.inflight
+      }
+      const p = request(`${API_UNIFIED_CATALOG}${force ? '?refresh=1' : ''}`)
+        .then((res) => {
+          const list = Array.isArray(res?.engines) ? res.engines : []
+          unifiedCatalogCache = { engines: list, fetchedAt: Date.now(), inflight: null }
+          return list
+        })
+        .catch(() => {
+          unifiedCatalogCache.inflight = null
+          return Array.isArray(unifiedCatalogCache.engines) ? unifiedCatalogCache.engines : []
+        })
+      unifiedCatalogCache.inflight = p
+      return await p
+    }
+
+    const hubLiveStore = (() => {
+      const sessions = new Map()
+      const listeners = new Set()
+      let connected = false
+      let running = false
+      let abortCtrl = null
+      let reconnectTimer = null
+      let retryMs = 1500
+
+      const notify = () => {
+        for (const fn of Array.from(listeners)) {
+          try { fn() } catch {}
+        }
+      }
+
+      const applySession = (sess) => {
+        if (!sess || !sess.childId) return
+        sessions.set(sess.childId, sess)
+        seedSessionInfoCache(sess.childId, sess)
+      }
+
+      const handleSseBlock = (block) => {
+        if (!block || block.startsWith(':')) return
+        let eventName = 'message'
+        const dataLines = []
+        for (const line of block.split('\n')) {
+          if (line.startsWith('event:')) eventName = line.slice(6).trim()
+          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim())
+        }
+        if (dataLines.length === 0) return
+        let payload
+        try { payload = JSON.parse(dataLines.join('\n')) } catch { return }
+        if (eventName === 'snapshot' && Array.isArray(payload?.sessions)) {
+          sessions.clear()
+          for (const s of payload.sessions) applySession(s)
+          notify()
+        } else if (eventName === 'session' && payload?.session) {
+          applySession(payload.session)
+          notify()
+        } else if (eventName === 'session-deleted' && payload?.childId) {
+          sessions.delete(payload.childId)
+          sessionInfoCache.delete(payload.childId)
+          notify()
+        }
+      }
+
+      const scheduleReconnect = () => {
+        if (!running || reconnectTimer) return
+        const delay = retryMs
+        retryMs = Math.min(retryMs * 2, 10_000)
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null
+          if (running) void connect()
+        }, delay)
+      }
+
+      const connect = async () => {
+        if (!running || typeof fetch !== 'function' || typeof ReadableStream === 'undefined') return
+        if (abortCtrl) {
+          try { abortCtrl.abort() } catch {}
+        }
+        const ctrl = new AbortController()
+        abortCtrl = ctrl
+        try {
+          const resp = await fetch(API_EVENTS, {
+            credentials: 'same-origin',
+            headers: { accept: 'text/event-stream' },
+            signal: ctrl.signal,
+          })
+          if (!resp.ok || !resp.body || typeof resp.body.getReader !== 'function') {
+            connected = false
+            notify()
+            scheduleReconnect()
+            return
+          }
+          connected = true
+          retryMs = 1500
+          notify()
+          const reader = resp.body.getReader()
+          const decoder = new TextDecoder()
+          let buf = ''
+          while (running && !ctrl.signal.aborted) {
+            const { value, done } = await reader.read()
+            if (done) break
+            buf += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n')
+            let sepIdx
+            while ((sepIdx = buf.indexOf('\n\n')) !== -1) {
+              const block = buf.slice(0, sepIdx).trim()
+              buf = buf.slice(sepIdx + 2)
+              if (block) handleSseBlock(block)
+            }
+          }
+        } catch {}
+        if (abortCtrl === ctrl) {
+          connected = false
+          notify()
+          if (running) scheduleReconnect()
+        }
+      }
+
+      return {
+        start() {
+          if (running) return
+          running = true
+          void connect()
+        },
+        reconnect() {
+          if (!running) return
+          if (reconnectTimer) {
+            clearTimeout(reconnectTimer)
+            reconnectTimer = null
+          }
+          retryMs = 1500
+          void connect()
+        },
+        stop() {
+          running = false
+          connected = false
+          if (reconnectTimer) {
+            clearTimeout(reconnectTimer)
+            reconnectTimer = null
+          }
+          if (abortCtrl) {
+            try { abortCtrl.abort() } catch {}
+            abortCtrl = null
+          }
+        },
+        subscribe(fn) {
+          listeners.add(fn)
+          return () => listeners.delete(fn)
+        },
+        isConnected() { return connected },
+        getSession(childId) { return childId ? (sessions.get(childId) || null) : null },
+        getAllSessions() {
+          return Array.from(sessions.values())
+            .sort((a, b) => (Number(Boolean(b.running)) - Number(Boolean(a.running))) || (Number(b.updatedAt || 0) - Number(a.updatedAt || 0)))
+        },
+        upsert(sess) {
+          applySession(sess)
+          notify()
+        },
+        remove(childId) {
+          if (sessions.delete(childId)) notify()
+        },
+      }
+    })()
+
+    function useHubLiveSession(childId) {
+      const [snap, setSnap] = React.useState(() => (childId ? hubLiveStore.getSession(childId) : null))
+      React.useEffect(() => {
+        if (!childId) { setSnap(null); return undefined }
+        setSnap(hubLiveStore.getSession(childId))
+        return hubLiveStore.subscribe(() => {
+          setSnap(hubLiveStore.getSession(childId))
+        })
+      }, [childId])
+      return snap
+    }
+
+    function useHubLiveSessions() {
+      const [list, setList] = React.useState(() => hubLiveStore.getAllSessions())
+      React.useEffect(() => {
+        setList(hubLiveStore.getAllSessions())
+        return hubLiveStore.subscribe(() => {
+          setList(hubLiveStore.getAllSessions())
+        })
+      }, [])
+      return list
     }
 
     function ensureToolViewRegistered(key) {
@@ -409,7 +731,7 @@ window.__ModuleLoader__.load({
           quote = ch
         } else if (ch === '\\') {
           inToken = true
-          if (i + 1 < str.length) {
+          if (i + 1 < str.length && (str[i + 1] === '"' || str[i + 1] === "'" || /\s/.test(str[i + 1]))) {
             cur += str[i + 1]
             i += 1
           } else cur += '\\'
@@ -506,6 +828,37 @@ window.__ModuleLoader__.load({
           modelId,
           fullLabel: group ? `${group} · ${leaf}` : leaf,
         }
+      }
+
+      // 0. JSON tuple ["provider","model"] used by DeepSeek Harness ACP (or ["engine",""] route)
+      if (val.startsWith('[') && val.endsWith(']')) {
+        try {
+          const parsedArr = JSON.parse(val)
+          if (Array.isArray(parsedArr) && parsedArr.length >= 2) {
+            const prov = String(parsedArr[0] ?? '').trim()
+            const mod = String(parsedArr[1] ?? '').trim()
+            if (!mod) {
+              const fallback = lbl && lbl !== val ? lbl : (prov ? `${prov} · 默认模型` : '默认模型')
+              return {
+                group: prov,
+                leaf: fallback,
+                code: '',
+                variant: '',
+                modelId: '',
+                fullLabel: fallback,
+              }
+            }
+            const humanLeaf = lbl && lbl !== val ? lbl : mod
+            return {
+              group: prov,
+              leaf: humanLeaf,
+              code: mod && humanLeaf !== mod ? mod : '',
+              variant: '',
+              modelId: mod,
+              fullLabel: prov ? `${prov} · ${humanLeaf}` : humanLeaf,
+            }
+          }
+        } catch {}
       }
 
       // 2. Slash-delimited format: <provider>[/<subchannel>]/<leaf>
@@ -708,9 +1061,11 @@ window.__ModuleLoader__.load({
             pinned.push(opt)
             continue
           }
-          const parsed = (groupBySlash || cascadeGroups) && opt.value
-            ? parseModelOption(opt.value, opt.label)
-            : { group: '', leaf: opt.label, code: opt.code || '' }
+          const parsed = opt.group
+            ? { group: String(opt.group), leaf: opt.label, code: opt.code || '' }
+            : ((groupBySlash || cascadeGroups) && opt.value
+              ? parseModelOption(opt.value, opt.label)
+              : { group: '', leaf: opt.label, code: opt.code || '' })
           const enriched = {
             ...opt,
             parsedGroup: parsed.group,
@@ -973,9 +1328,11 @@ window.__ModuleLoader__.load({
       } else {
         const filtered = q
           ? safeOpts.filter((o) => {
-            const parsed = (groupBySlash || cascadeGroups) && o.value
-              ? parseModelOption(o.value, o.label)
-              : { group: '', leaf: o.label || '', code: o.code || '' }
+            const parsed = o.group
+              ? { group: String(o.group), leaf: o.label || '', code: o.code || '' }
+              : ((groupBySlash || cascadeGroups) && o.value
+                ? parseModelOption(o.value, o.label)
+                : { group: '', leaf: o.label || '', code: o.code || '' })
             return (o.label || '').toLowerCase().includes(q)
               || (o.value || '').toLowerCase().includes(q)
               || parsed.group.toLowerCase().includes(q)
@@ -987,9 +1344,11 @@ window.__ModuleLoader__.load({
 
         let lastGroup = null
         for (const opt of filtered) {
-          const parsed = (groupBySlash || cascadeGroups) && opt.value
-            ? parseModelOption(opt.value, opt.label)
-            : { group: '', leaf: opt.label, code: opt.code || '' }
+          const parsed = opt.group
+            ? { group: String(opt.group), leaf: opt.label, code: opt.code || '' }
+            : ((groupBySlash || cascadeGroups) && opt.value
+              ? parseModelOption(opt.value, opt.label)
+              : { group: '', leaf: opt.label, code: opt.code || '' })
           const groupTitle = parsed.group
           const rowLabel = groupTitle ? parsed.leaf : opt.label
           const rowCode = opt.code || parsed.code || ''
@@ -1020,7 +1379,10 @@ window.__ModuleLoader__.load({
       // Compute trigger display
       let triggerPrefix = ''
       let triggerMain = matchedOpt ? matchedOpt.label : (value ? formatModelDisplay(value) : (safeOpts[0]?.label || ''))
-      if ((groupBySlash || cascadeGroups) && matchedOpt && matchedOpt.value) {
+      if (matchedOpt && matchedOpt.group) {
+        triggerPrefix = String(matchedOpt.group)
+        triggerMain = matchedOpt.label
+      } else if ((groupBySlash || cascadeGroups) && matchedOpt && matchedOpt.value) {
         const sp = parseModelOption(matchedOpt.value, matchedOpt.label)
         if (sp.group) {
           triggerPrefix = sp.group
@@ -1809,13 +2171,58 @@ window.__ModuleLoader__.load({
         h('rect', { x: 3, y: 3, width: 10, height: 10, rx: 3, fill: 'currentColor' }))
     }
 
+    /**
+     * A replacing composer that throws during render leaves the slot empty — no input box at
+     * all, and nothing on screen to explain why. Surface the failure instead of swallowing it.
+     */
+    class ComposerBoundary extends React.Component {
+      constructor(props) {
+        super(props)
+        this.state = { err: null }
+      }
+
+      static getDerivedStateFromError(err) {
+        return { err }
+      }
+
+      componentDidCatch(err) {
+        try {
+          void request(API_DEBUG_COMPOSER, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              phase: 'render-error',
+              childId: this.props?.childId || '',
+              error: String(err?.message ?? err),
+              stack: String(err?.stack ?? '').slice(0, 1200),
+            }),
+          }).catch(() => {})
+        } catch {}
+      }
+
+      render() {
+        if (this.state.err) {
+          return h('div', { className: 'acpInRoot' },
+            h('div', { className: 'acpInNotice', role: 'alert' },
+              `ACP 输入框渲染失败：${String(this.state.err?.message ?? this.state.err)}`))
+        }
+        return this.props.children
+      }
+    }
+
+    function AcpSubagentComposerBoundary(props) {
+      return h(ComposerBoundary, { childId: props?.matched?.sessionId || '' },
+        h(AcpSubagentComposer, props))
+    }
+
     function AcpSubagentComposer({ matched, useProjection, useChat, initialInfo = null }) {
       ensureStylesInjected()
       const childId = matched?.sessionId || ''
       const hostRunning = Boolean(matched?.running)
+      const liveSnap = useHubLiveSession(childId)
       const readInitialInfo = () => {
         if (initialInfo) return initialInfo
-        const cached = childId ? sessionInfoCache.get(childId) || null : null
+        const cached = childId ? (hubLiveStore.getSession(childId) || sessionInfoCache.get(childId) || null) : null
         if (!cached) return null
         return !hostRunning && cached.running ? { ...cached, running: false } : cached
       }
@@ -1824,16 +2231,48 @@ window.__ModuleLoader__.load({
       const prevChildIdRef = React.useRef(childId)
       const [stopping, setStopping] = React.useState(false)
       const [sending, setSending] = React.useState(false)
-      const [promptText, setPromptText] = React.useState('')
+      const [promptText, setPromptTextState] = React.useState(() => (childId ? (draftTextBySession.get(childId) || '') : ''))
+      const [queuedPrompt, setQueuedPromptState] = React.useState(() => (childId ? (queuedPromptBySession.get(childId) || '') : ''))
       const [notifyParent, setNotifyParent] = React.useState(false)
       const [err, setErr] = React.useState('')
       const textareaRef = React.useRef(null)
       const subagentDesc = typeof useProjection === 'function' ? useProjection('subagent') : undefined
 
+      const setPromptText = React.useCallback((next) => {
+        setPromptTextState((prev) => {
+          const val = typeof next === 'function' ? next(prev) : next
+          if (childId) {
+            if (val) draftTextBySession.set(childId, val)
+            else draftTextBySession.delete(childId)
+          }
+          return val
+        })
+      }, [childId])
+
+      const setQueuedPrompt = React.useCallback((next) => {
+        setQueuedPromptState((prev) => {
+          const val = typeof next === 'function' ? next(prev) : next
+          if (childId) {
+            if (val) queuedPromptBySession.set(childId, val)
+            else queuedPromptBySession.delete(childId)
+          }
+          return val
+        })
+      }, [childId])
+
+      React.useEffect(() => {
+        if (liveSnap && liveSnap.childId === childId) {
+          setInfo(liveSnap)
+        }
+      }, [liveSnap, childId])
+
       React.useEffect(() => {
         if (prevChildIdRef.current !== childId) {
           prevChildIdRef.current = childId
           setInfo(readInitialInfo())
+          setPromptTextState(childId ? (draftTextBySession.get(childId) || '') : '')
+          setQueuedPromptState(childId ? (queuedPromptBySession.get(childId) || '') : '')
+          setErr('')
         }
       }, [childId, initialInfo, hostRunning])
 
@@ -1855,7 +2294,10 @@ window.__ModuleLoader__.load({
         try {
           const res = await request(`${API_SESSION}?childId=${encodeURIComponent(childId)}`)
           const next = res.session || null
-          if (next) seedSessionInfoCache(childId, next)
+          if (next) {
+            seedSessionInfoCache(childId, next)
+            hubLiveStore.upsert(next)
+          }
           setInfo(next)
         } catch {}
       }, [childId])
@@ -1864,21 +2306,54 @@ window.__ModuleLoader__.load({
         void refreshInfo()
       }, [refreshInfo, hostRunning])
 
-      const isRunning = hostRunning || (prevHostRunning && !hostRunning ? false : Boolean(info?.running))
+      const isRunning = hostRunning || (prevHostRunning && !hostRunning ? false : Boolean(info?.running)) || info?.status === 'working'
 
+      // SSE (`hubLiveStore`) delivers live transitions immediately; only keep a light fallback
+      // poll when SSE is not connected (e.g. unit tests or transitional reconnects).
       React.useEffect(() => {
         if (!isRunning) {
           setStopping(false)
           return undefined
         }
-        const timer = setInterval(() => { void refreshInfo() }, 2000)
+        const timer = setInterval(() => {
+          if (!hubLiveStore.isConnected()) void refreshInfo()
+        }, 4000)
         return () => clearInterval(timer)
       }, [isRunning, refreshInfo])
+
+      // P1: ack the `done` badge as soon as the user actually opens this session
+      const ackedRef = React.useRef('')
+      React.useEffect(() => {
+        const status = info?.status
+        if (!childId || (status !== 'done' && status !== 'error')) return
+        const key = `${childId}:${info?.round ?? 0}:${status}`
+        if (ackedRef.current === key) return
+        ackedRef.current = key
+        void request(API_ACK_SESSION, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ childId }),
+        }).then(() => {
+          seedSessionInfoCache(childId, { status: 'idle' })
+          setInfo(cur => (cur ? { ...cur, status: 'idle' } : cur))
+        }).catch(() => {})
+      }, [childId, info?.status, info?.round])
+
+      // Fallback poll for blocked approval only if SSE is disconnected
+      React.useEffect(() => {
+        if (!childId || info?.status !== 'blocked' || typeof fetch !== 'function') return undefined
+        const timer = setInterval(() => {
+          if (!hubLiveStore.isConnected()) void refreshInfo()
+        }, 2500)
+        return () => clearInterval(timer)
+      }, [childId, info?.status, refreshInfo])
 
       const handleStop = React.useCallback(async () => {
         if (!childId || stopping) return
         setStopping(true)
         setErr('')
+        // Cancelling a turn should not unexpectedly fire a queued follow-up right after abort.
+        setQueuedPrompt('')
         try {
           await request(API_CANCEL, {
             method: 'POST',
@@ -1890,7 +2365,7 @@ window.__ModuleLoader__.load({
           setErr(String(e?.message ?? e))
           setStopping(false)
         }
-      }, [childId, stopping, refreshInfo])
+      }, [childId, stopping, refreshInfo, setQueuedPrompt])
 
       React.useEffect(() => {
         if (!isRunning || typeof window === 'undefined') return undefined
@@ -1912,10 +2387,174 @@ window.__ModuleLoader__.load({
         el.style.height = `${Math.min(Math.max(el.scrollHeight || 36, 36), maxH)}px`
       }, [promptText, isRunning])
 
-      const handleSend = async (e) => {
-        if (e) e.preventDefault()
-        const clean = promptText.trim()
-        if (!clean || sending || isRunning) return
+      const [switchingRoute, setSwitchingRoute] = React.useState(false)
+      const [unifiedEngines, setUnifiedEngines] = React.useState(() => (Array.isArray(unifiedCatalogCache.engines) ? unifiedCatalogCache.engines : []))
+      const [loadingUnified, setLoadingUnified] = React.useState(false)
+      const [perModelReasoning, setPerModelReasoning] = React.useState({})
+      const [ckOpen, setCkOpen] = React.useState(false)
+      const [restoringCheckpoint, setRestoringCheckpoint] = React.useState(false)
+      const [pendingRestore, setPendingRestore] = React.useState(null)
+      const [ckList, setCkList] = React.useState([])
+      const [ckDiff, setCkDiff] = React.useState(null)
+      const [ckDiag, setCkDiag] = React.useState(null)
+
+      const loadUnifiedCatalog = React.useCallback(async (force = false) => {
+        if (typeof fetch !== 'function') return []
+        setLoadingUnified(true)
+        try {
+          const list = await fetchUnifiedCatalogCached(force)
+          setUnifiedEngines(list)
+          return list
+        } catch {
+          return []
+        } finally {
+          setLoadingUnified(false)
+        }
+      }, [])
+
+      React.useEffect(() => {
+        let alive = true
+        void (async () => {
+          const cached = await loadUnifiedCatalog(false)
+          // Only force a live re-probe when cached catalog is empty or all engines have 0 models.
+          const hasAnyModel = Array.isArray(cached) && cached.some(e => Array.isArray(e?.models) && e.models.length > 0)
+          if (alive && !hasAnyModel) {
+            await loadUnifiedCatalog(true)
+          }
+        })()
+        return () => { alive = false }
+      }, [loadUnifiedCatalog])
+
+      // Last-resort picker source: the session's own agent catalog.
+      const [fallbackModels, setFallbackModels] = React.useState([])
+      React.useEffect(() => {
+        const agentId = info?.agentId
+        if (!agentId || unifiedEngines.length > 0) return undefined
+        let alive = true
+        void request(`${API_CATALOG}?id=${encodeURIComponent(agentId)}`)
+          .then((res) => {
+            if (!alive) return
+            setFallbackModels(Array.isArray(res?.models) ? res.models : [])
+          })
+          .catch(() => {})
+        return () => { alive = false }
+      }, [info?.agentId, unifiedEngines.length])
+
+      const pendingSwitch = info?.pendingSwitch || null
+      const selectedEngineId = pendingSwitch?.agentId || info?.agentId || ''
+      const selectedModelVal = pendingSwitch ? (pendingSwitch.model ?? '') : (info?.model ?? '')
+      const selectedReasoningVal = pendingSwitch ? (pendingSwitch.reasoning ?? '') : (info?.reasoning ?? '')
+
+      const unifiedRouteOptions = React.useMemo(() => {
+        // Fall back to the single session's own catalog when the unified probe returned
+        // nothing, so the engine/model picker is never silently absent.
+        const engines = unifiedEngines.length > 0
+          ? unifiedEngines
+          : (fallbackModels.length > 0 && info?.agentId
+            ? [{
+              agentId: info.agentId,
+              name: info.label || info.agentId,
+              models: fallbackModels,
+              current: info.model || '',
+            }]
+            : [])
+        const opts = []
+        for (const eng of engines) {
+          const engLabel = eng.name || eng.agentId
+          const models = Array.isArray(eng.models) ? eng.models : []
+          opts.push({
+            value: JSON.stringify([eng.agentId, '']),
+            label: eng.current ? `默认 (${formatModelDisplay(eng.current)})` : `${engLabel} (默认)`,
+            group: engLabel,
+            code: eng.current ? formatModelDisplay(eng.current) : eng.agentId,
+          })
+          for (const m of models) {
+            const subGroup = m.groupName || m.group || ''
+            const groupLabel = subGroup ? `${engLabel} · ${subGroup}` : engLabel
+            const parsed = parseModelOption(m.value, m.name)
+            opts.push({
+              value: JSON.stringify([eng.agentId, m.value]),
+              label: parsed.leaf || m.name || m.value,
+              group: groupLabel,
+              code: parsed.code || (m.value !== (m.name || '') ? m.value : ''),
+            })
+          }
+        }
+        return opts
+      }, [unifiedEngines, fallbackModels, info?.agentId, info?.label, info?.model])
+
+      const selectedEngineObj = React.useMemo(
+        () => unifiedEngines.find(e => e.agentId === selectedEngineId) || null,
+        [unifiedEngines, selectedEngineId],
+      )
+
+      const effectiveModelForReasoning = selectedModelVal || selectedEngineObj?.current || ''
+      const reasoningCacheKey = `${selectedEngineId}::${effectiveModelForReasoning}`
+
+      React.useEffect(() => {
+        if (!selectedEngineId || !effectiveModelForReasoning || typeof fetch !== 'function') return
+        if (perModelReasoning[reasoningCacheKey] !== undefined) return
+        const mHit = (selectedEngineObj?.models || []).find(m => m.value === effectiveModelForReasoning)
+        if (Array.isArray(mHit?.effortOptions)) return
+        if (effectiveModelForReasoning === (selectedEngineObj?.current || '') && Array.isArray(selectedEngineObj?.reasoning)) {
+          return
+        }
+        let cancelled = false
+        void request(`${API_CATALOG}?id=${encodeURIComponent(selectedEngineId)}&model=${encodeURIComponent(effectiveModelForReasoning)}`)
+          .then((res) => {
+            if (cancelled) return
+            const list = Array.isArray(res?.catalog?.reasoning) ? res.catalog.reasoning : []
+            setPerModelReasoning(prev => ({ ...prev, [reasoningCacheKey]: list }))
+          })
+          .catch(() => {})
+        return () => { cancelled = true }
+      }, [selectedEngineId, effectiveModelForReasoning, reasoningCacheKey, selectedEngineObj, perModelReasoning])
+
+      const activeReasoningOpts = React.useMemo(() => {
+        if (!selectedEngineObj) return []
+        const mHit = (selectedEngineObj.models || []).find(m => m.value === effectiveModelForReasoning)
+        if (Array.isArray(mHit?.effortOptions)) return mHit.effortOptions
+        if (Array.isArray(perModelReasoning[reasoningCacheKey])) return perModelReasoning[reasoningCacheKey]
+        return Array.isArray(selectedEngineObj.reasoning) ? selectedEngineObj.reasoning : []
+      }, [selectedEngineObj, effectiveModelForReasoning, perModelReasoning, reasoningCacheKey])
+
+      const stageRouteSwitch = React.useCallback(async (nextAgentId, nextModel, nextReasoning = '', clear = false) => {
+        if (!childId || switchingRoute) return
+        setSwitchingRoute(true)
+        setErr('')
+        try {
+          await request(API_SET_SESSION_ROUTE, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              childId,
+              agentId: nextAgentId,
+              model: nextModel,
+              reasoning: nextReasoning,
+              clear,
+            }),
+          })
+          await refreshInfo()
+        } catch (switchErr) {
+          setErr(String(switchErr?.message ?? switchErr))
+        } finally {
+          setSwitchingRoute(false)
+        }
+      }, [childId, switchingRoute, refreshInfo])
+
+      const handleUnifiedRouteChange = (encoded) => {
+        if (!encoded) return
+        try {
+          const pair = JSON.parse(encoded)
+          if (Array.isArray(pair) && pair.length >= 2) {
+            const [nextEng, nextMod] = pair
+            void stageRouteSwitch(String(nextEng || ''), String(nextMod || ''), '')
+          }
+        } catch {}
+      }
+
+      const dispatchPrompt = React.useCallback(async (clean) => {
+        if (!clean || !childId) return
         setSending(true)
         setErr('')
         try {
@@ -1924,18 +2563,134 @@ window.__ModuleLoader__.load({
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ childId, prompt: clean, notifyParent }),
           })
-          setPromptText('')
           await refreshInfo()
         } catch (sendErr) {
           setErr(String(sendErr?.message ?? sendErr))
+          setPromptText(cur => (cur ? cur : clean))
         } finally {
           setSending(false)
         }
+      }, [childId, notifyParent, refreshInfo, setPromptText])
+
+      const handleSend = async (e) => {
+        if (e) e.preventDefault()
+        const clean = promptText.trim()
+        if (!clean || sending) return
+        if (isRunning) {
+          // Non-blocking queue while agent is busy: auto-dispatches once the current turn settles.
+          setQueuedPrompt(prev => (prev ? `${prev}\n${clean}` : clean))
+          setPromptText('')
+          return
+        }
+        setPromptText('')
+        await dispatchPrompt(clean)
       }
 
+      // Auto-dispatch queued prompt as soon as the active turn settles cleanly.
+      const prevRunningForQueueRef = React.useRef(isRunning)
+      React.useEffect(() => {
+        const wasRunning = prevRunningForQueueRef.current
+        prevRunningForQueueRef.current = isRunning
+        if (wasRunning && !isRunning && !sending && queuedPrompt.trim()) {
+          const nextToSend = queuedPrompt.trim()
+          setQueuedPrompt('')
+          void dispatchPrompt(nextToSend)
+        }
+      }, [isRunning, sending, queuedPrompt, setQueuedPrompt, dispatchPrompt])
+
+      // Derived labels must be declared before anything that interpolates them
+      // (`placeholderText` below). Only `isReadOnly` has to stay *after* the hooks.
       const label = info?.label || subagentDesc?.label || 'ACP 子智能体'
+      const displayBadgeLabel = selectedEngineObj?.name || label
       const agentId = info?.agentId || ''
-      const round = info?.round || 1
+      const round = typeof info?.round === 'number' ? info.round : 1
+
+      const inputDisabled = sending
+      const placeholderText = isRunning
+        ? `${label} 正在执行第 ${round} 轮… 可提前输入下一条（Enter 排队，Esc 停止）`
+        : `继续向 ${label} 发消息，Enter 发送，Shift+Enter 换行`
+      const modelSummary = info?.model ? formatModelDisplay(info.model) : ''
+
+      const onCardMouseDown = (e) => {
+        if (inputDisabled || e.button !== 0 || e.defaultPrevented) return
+        const target = e.target
+        if (!target || typeof target.closest !== 'function') return
+        if (target.closest('button, a, input, select, textarea, [role="button"]')) return
+        e.preventDefault()
+        textareaRef.current?.focus?.()
+      }
+
+      const currentRouteEncoded = selectedEngineId
+        ? JSON.stringify([selectedEngineId, selectedModelVal || ''])
+        : ''
+      const isCrossPending = Boolean(pendingSwitch && info?.agentId && pendingSwitch.agentId !== info.agentId)
+      const pendingTargetEngName = pendingSwitch
+        ? (unifiedEngines.find(e => e.agentId === pendingSwitch.agentId)?.name || pendingSwitch.agentId)
+        : ''
+      const pendingModelDisplay = pendingSwitch?.model ? formatModelDisplay(pendingSwitch.model) : '默认模型'
+      const pendingPerm = info?.pendingPermission || null
+      const statusMeta = SESSION_STATUS_META[info?.status || 'idle'] || SESSION_STATUS_META.idle
+      const checkpoints = Array.isArray(info?.checkpoints) ? info.checkpoints : []
+      const checkpointCount = checkpoints.filter(c => c.stage === 'pre').length
+
+      // NOTE: every Hook below must stay ABOVE the `if (isReadOnly)` early return,
+      // otherwise switching between read-only and resumable sessions violates the
+      // Rules of Hooks and React throws "Rendered fewer hooks than expected".
+      const handleRestoreCheckpoint = React.useCallback(async (treeSha, mode = '') => {
+        if (!childId || !treeSha || restoringCheckpoint) return
+        setRestoringCheckpoint(true)
+        setErr('')
+        try {
+          await request(API_RESTORE_CHECKPOINT, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ childId, treeSha, ...(mode ? { mode } : {}) }),
+          })
+          setPendingRestore(null)
+          setCkOpen(false)
+          await refreshInfo()
+        } catch (restoreErr) {
+          if (restoreErr?.body?.needsConfirm || restoreErr?.body?.needsFilesOnlyConfirm) {
+            setPendingRestore({
+              treeSha,
+              message: String(restoreErr?.message ?? '该快照早于当前轮次，请确认回滚方式。'),
+              targetTurn: restoreErr.body?.targetTurn,
+              latestTurn: restoreErr.body?.latestTurn,
+            })
+          } else {
+            setErr(String(restoreErr?.message ?? restoreErr))
+          }
+        } finally {
+          setRestoringCheckpoint(false)
+        }
+      }, [childId, restoringCheckpoint, refreshInfo])
+
+      const handleResolvePermission = React.useCallback(async (decision, optionId = '') => {
+        if (!childId) return
+        setErr('')
+        try {
+          await request(API_RESOLVE_PERMISSION, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ childId, decision, optionId }),
+          })
+          await refreshInfo()
+        } catch (permErr) {
+          setErr(String(permErr?.message ?? permErr))
+        }
+      }, [childId, refreshInfo])
+
+      React.useEffect(() => {
+        if (!ckOpen || !childId) return
+        void request(`${API_CHECKPOINTS}?childId=${encodeURIComponent(childId)}`)
+          .then((res) => {
+            setCkList(Array.isArray(res.checkpoints) ? res.checkpoints : [])
+            setCkDiff(res.lastCheckpointDiff || null)
+            setCkDiag(res.checkpointDiagnostic || (res.checkpointAvailable === false ? { reason: 'git-not-found' } : null))
+          })
+          .catch(() => {})
+      }, [ckOpen, childId, info?.round])
+
       const isReadOnly = !isRunning && Boolean(info) && (info.allowResume === false || !info.canResume)
 
       if (isReadOnly) {
@@ -1950,23 +2705,133 @@ window.__ModuleLoader__.load({
           h(SubagentStatsDock, { useProjection, useChat, running: isRunning, round, startedAt: info?.startedAt ?? null }))
       }
 
-      const inputDisabled = isRunning || sending
-      const placeholderText = isRunning
-        ? `${label} 正在执行第 ${round} 轮…（按 Esc 或点击右侧按钮停止）`
-        : `继续向 ${label} 发消息，Enter 发送，Shift+Enter 换行`
-      const modelSummary = info?.model ? formatModelDisplay(info.model) : ''
-
-      const onCardMouseDown = (e) => {
-        if (inputDisabled || e.button !== 0 || e.defaultPrevented) return
-        const target = e.target
-        if (!target || typeof target.closest !== 'function') return
-        if (target.closest('button, a, input, select, textarea, [role="button"]')) return
-        e.preventDefault()
-        textareaRef.current?.focus?.()
-      }
 
       return h('div', { className: 'acpInRoot' },
         err ? h('div', { className: 'acpInNotice', role: 'alert' }, err) : null,
+        ckOpen
+          ? h('div', { className: 'acpCkPop', role: 'dialog', 'aria-label': '工作区快照与回滚' },
+            h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' } },
+              h('strong', { style: { fontSize: '12.5px' } }, '工作区快照（隐藏 Git Ref）'),
+              h('button', {
+                type: 'button',
+                className: 'acpInPendingCancel',
+                onClick: () => { setPendingRestore(null); setCkOpen(false) },
+              }, '关闭')),
+            h('div', { className: 'acpHubHint', style: { marginBottom: '8px' } },
+              '每轮开跑前与结束后自动快照。回滚只改工作区文件，不移动 HEAD、不新增提交、不动你的分支；回滚前还会自动留一个 before-restore 备份。'),
+            ckList.some(c => c.snapshotMode === 'stash' || c.includesUntracked === false)
+              ? h('div', { className: 'acpHubHint', style: { color: '#d97706', marginBottom: '8px' } },
+                '本工作区 git add -A 失败，快照退回仅跟踪文件模式：未跟踪文件（例如独立 git 仓库里的插件目录）不会出现在改动列表，也不会被回滚。')
+              : null,
+            pendingRestore
+              ? h('div', { className: 'acpCkConfirm', role: 'alert' },
+                h('div', null, pendingRestore.message),
+                h('div', { className: 'acpCkConfirmActions' },
+                  h('button', {
+                    type: 'button',
+                    className: 'acpInPermBtn acpInPermBtnAllow',
+                    disabled: restoringCheckpoint,
+                    onClick: () => void handleRestoreCheckpoint(pendingRestore.treeSha, 'reset-session'),
+                  }, restoringCheckpoint ? '回滚中…' : '回滚并重建上下文（推荐）'),
+                  h('button', {
+                    type: 'button',
+                    className: 'acpInPermBtn',
+                    disabled: restoringCheckpoint,
+                    onClick: () => void handleRestoreCheckpoint(pendingRestore.treeSha, 'files-only'),
+                  }, '仅回滚文件'),
+                  h('button', {
+                    type: 'button',
+                    className: 'acpInPendingCancel',
+                    disabled: restoringCheckpoint,
+                    onClick: () => setPendingRestore(null),
+                  }, '取消')))
+              : null,
+            ckDiff?.changed
+              ? h('div', { style: { marginBottom: '8px', padding: '7px 9px', borderRadius: '7px', background: 'var(--dsw-alias-bg-module-platform)' } },
+                h('div', { style: { fontWeight: 600, fontSize: '11.5px' } }, `最近一轮改动：${ckDiff.stat || '文件已变更'}`),
+                (ckDiff.files || []).slice(0, 8).map(f => h('div', { key: `${f.status}:${f.path}`, className: 'acpCkMeta' }, `${f.status}  ${f.path}`)))
+              : null,
+            ckList.length === 0
+              ? h('div', { className: 'acpHubHint' },
+                ckDiag?.reason
+                  ? `该会话暂无快照（诊断：${ckDiag.reason}${ckDiag.error ? ` · ${String(ckDiag.error).slice(0, 120)}` : ''}）。`
+                  : '该会话暂无快照（工作区不是 Git 仓库，或尚未跑过完整一轮）。')
+              : ckList
+                .filter(c => c.stage === 'pre')
+                .sort((a, b) => b.turn - a.turn)
+                .map(c => h('div', { key: `${c.turn}:${c.stage}`, className: 'acpCkRow' },
+                  h('div', null,
+                    h('div', null,
+                      `第 ${c.turn} 轮 开跑前`,
+                      (c.snapshotMode === 'stash' || c.includesUntracked === false)
+                        ? h('span', { className: 'acpCkMeta', style: { marginLeft: '6px' } }, '[仅跟踪文件]')
+                        : null),
+                    h('div', { className: 'acpCkMeta' },
+                      `${(c.treeSha || '').slice(0, 8)} · ${new Date(c.createdAt || 0).toLocaleTimeString()}`)),
+                  h('button', {
+                    type: 'button',
+                    className: 'acpInPermBtn',
+                    disabled: restoringCheckpoint || isRunning,
+                    onClick: () => void handleRestoreCheckpoint(c.treeSha),
+                  }, restoringCheckpoint ? '回滚中…' : '回滚到此')))
+          )
+          : null,
+        pendingPerm
+          ? h('div', { className: 'acpInPermBar', role: 'alertdialog', 'aria-label': '权限请求待审批' },
+            h('div', { className: 'acpInPermHead' },
+              h('span', null, `⚠ ${displayBadgeLabel} 请求执行受保护操作`),
+              h('span', { className: 'acpStBadge acpStBlocked' },
+                h('span', { className: 'acpStDot', 'aria-hidden': 'true' }), '待审批')),
+            h('div', { className: 'acpInPermTool' }, `${pendingPerm.toolKind || 'tool'} · ${pendingPerm.toolTitle || '未知操作'}`),
+            h('div', { className: 'acpInPermActions' },
+              pendingPerm.options.map(opt => h('button', {
+                key: opt.optionId || opt.kind,
+                type: 'button',
+                className: 'acpInPermBtn' + (/^allow/.test(opt.kind) ? ' acpInPermBtnAllow' : (/^reject/.test(opt.kind) ? ' acpInPermBtnReject' : '')),
+                onClick: () => void handleResolvePermission('', opt.optionId),
+              }, opt.name || opt.kind || opt.optionId)),
+              h('button', {
+                type: 'button',
+                className: 'acpInPermBtn',
+                onClick: () => void handleResolvePermission('reject'),
+              }, '全部拒绝'),
+              h('span', { className: 'acpHubHint', style: { alignSelf: 'center' } }, '5 分钟未响应将自动按拒绝处理')))
+          : null,
+        pendingSwitch
+          ? h('div', {
+            className: 'acpInPendingBar' + (isCrossPending ? ' acpInPendingCross' : ''),
+            role: 'status',
+          },
+          h('span', null, isCrossPending
+            ? `下次发送时跨引擎交接 → ${pendingTargetEngName} · ${pendingModelDisplay}${pendingSwitch.reasoning ? ` (${pendingSwitch.reasoning})` : ''}（保留上下文）`
+            : `下次发送时同引擎热切换 → ${pendingModelDisplay}${pendingSwitch.reasoning ? ` (${pendingSwitch.reasoning})` : ''}`),
+          h('button', {
+            type: 'button',
+            className: 'acpInPendingCancel',
+            disabled: switchingRoute,
+            onClick: () => void stageRouteSwitch(info?.agentId || '', info?.model || '', info?.reasoning || '', true),
+          }, '取消切换'))
+          : null,
+        queuedPrompt
+          ? h('div', { className: 'acpInQueueBar', role: 'status' },
+            h('span', { className: 'acpInQueueText', title: queuedPrompt }, `已排队（本轮结束后自动发送）：${queuedPrompt}`),
+            h('div', { style: { display: 'inline-flex', gap: '4px', flex: 'none' } },
+              h('button', {
+                type: 'button',
+                className: 'acpInPendingCancel',
+                onClick: () => {
+                  const back = queuedPrompt
+                  setQueuedPrompt('')
+                  setPromptText(cur => (cur ? `${back}\n${cur}` : back))
+                  textareaRef.current?.focus?.()
+                },
+              }, '编辑'),
+              h('button', {
+                type: 'button',
+                className: 'acpInPendingCancel',
+                onClick: () => setQueuedPrompt(''),
+              }, '取消')))
+          : null,
         h('form', {
           className: 'acpInCard',
           'data-composer-card': '',
@@ -1993,30 +2858,102 @@ window.__ModuleLoader__.load({
         h('div', { className: 'acpInRow' },
           h('div', { className: 'acpInTools' },
             h('span', { className: 'acpInAgentBadge' },
-              agentId
+              (selectedEngineId || agentId)
                 ? h('span', { className: 'acpInAgentIcon', 'aria-hidden': 'true' },
-                  h('img', { src: `/api/acp-hub.icon?id=${encodeURIComponent(agentId)}`, alt: '' }))
+                  h('img', { src: `/api/acp-hub.icon?id=${encodeURIComponent(selectedEngineId || agentId)}`, alt: '' }))
                 : (isRunning ? h('span', { className: 'acpAgentPulse', 'aria-hidden': 'true' }) : null),
-              h('span', null, label),
-              h('span', { className: 'acpInRoundTag' }, `R${isRunning ? round : round + 1}`)),
-            h('button', {
-              type: 'button',
-              className: 'acpInChip' + (notifyParent ? ' acpInChipActive' : ''),
-              'aria-pressed': notifyParent,
-              disabled: sending,
-              onMouseDown: e => e.preventDefault(),
-              onClick: () => setNotifyParent(v => !v),
-              title: '开启后，本轮手动追问结束时同步向父会话投递完成通知',
-            },
-            h('span', {
-              className: 'acpHubDot' + (notifyParent ? '' : ' acpHubDotMuted'),
-              style: notifyParent ? { background: 'currentColor' } : undefined,
-              'aria-hidden': 'true',
-            }),
-            '通知主会话')),
+              h('span', null, displayBadgeLabel),
+              h('span', { className: 'acpInRoundTag' }, `R${isRunning ? Math.max(1, round) : round + 1}`),
+              h('span', { className: `acpStBadge ${statusMeta.cls}` },
+                h('span', { className: 'acpStDot', 'aria-hidden': 'true' }),
+                statusMeta.label),
+              info?.warm
+                ? h('span', { className: 'acpCkWarm', title: 'ACP 进程保持热连接，下一轮追问零启动延迟' }, '热连接')
+                : (info?.hibernated
+                  ? h('span', { className: 'acpCkWarm', style: { background: 'var(--dsw-alias-bg-module-platform)', color: 'var(--dsw-alias-label-tertiary, #8a8f98)' }, title: '进程已休眠释放内存，发送下一条消息时自动唤醒并恢复会话' }, '已休眠')
+                  : null)),
+            !info?.standalone
+              ? h('button', {
+                type: 'button',
+                className: 'acpInChip' + (notifyParent ? ' acpInChipActive' : ''),
+                'aria-pressed': notifyParent,
+                disabled: sending,
+                onMouseDown: e => e.preventDefault(),
+                onClick: () => setNotifyParent(v => !v),
+                title: '开启后，本轮手动追问结束时同步向父会话投递完成通知',
+              },
+              h('span', {
+                className: 'acpHubDot' + (notifyParent ? '' : ' acpHubDotMuted'),
+                style: notifyParent ? { background: 'currentColor' } : undefined,
+                'aria-hidden': 'true',
+              }),
+              '通知主会话')
+              : null),
           h('div', { className: 'acpInTrailing' },
-            modelSummary
-              ? h('span', { className: 'acpInModelCap', title: info?.model || modelSummary }, modelSummary)
+            unifiedRouteOptions.length > 0
+              ? h('div', { className: 'acpInRouteWrap' },
+                h('div', { className: 'acpInRoutePicker' },
+                  h(HubSelect, {
+                    value: currentRouteEncoded,
+                    options: unifiedRouteOptions,
+                    onChange: handleUnifiedRouteChange,
+                    disabled: switchingRoute || loadingUnified,
+                    compact: true,
+                    cascadeGroups: true,
+                    searchable: true,
+                    searchPlaceholder: '搜索引擎或模型…',
+                  })),
+                activeReasoningOpts.length > 0
+                  ? h('div', { className: 'acpInReasonPicker' },
+                    h(HubSelect, {
+                      value: selectedReasoningVal || '',
+                      options: [
+                        { value: '', label: '默认思考' },
+                        ...activeReasoningOpts.map(o => ({ value: o.value, label: o.name || o.value })),
+                      ],
+                      onChange: val => void stageRouteSwitch(selectedEngineId, selectedModelVal, val),
+                      disabled: switchingRoute,
+                      compact: true,
+                      searchable: false,
+                    }))
+                  : null)
+              : (modelSummary
+                ? h('span', { className: 'acpInModelCap', title: info?.model || modelSummary }, modelSummary)
+                : null),
+            checkpointCount > 0
+              ? h('button', {
+                type: 'button',
+                className: 'acpInChip',
+                disabled: isRunning || restoringCheckpoint,
+                title: '查看本轮文件改动快照并一键回滚（隐藏 Git Ref，不污染分支）',
+                onClick: () => setCkOpen(v => !v),
+              }, restoringCheckpoint ? '回滚中…' : `快照 ${checkpointCount}`)
+              : null,
+            info?.warm && !isRunning
+              ? h('button', {
+                type: 'button',
+                className: 'acpInChip',
+                title: '结束热连接并释放进程内存（下次发言自动唤醒）',
+                onClick: async () => {
+                  try {
+                    await request(API_HIBERNATE, {
+                      method: 'POST',
+                      headers: { 'content-type': 'application/json' },
+                      body: JSON.stringify({ childId }),
+                    })
+                    await refreshInfo()
+                  } catch {}
+                },
+              }, '休眠')
+              : null,
+            isRunning && promptText.trim()
+              ? h('button', {
+                type: 'submit',
+                className: 'acpInChip acpInChipActive',
+                disabled: sending,
+                title: '加入队列，本轮结束后自动发送 (Enter)',
+                onMouseDown: e => e.preventDefault(),
+              }, '排队')
               : null,
             isRunning
               ? h('button', {
@@ -2081,6 +3018,8 @@ window.__ModuleLoader__.load({
               running,
               startedAt,
               parentSessionId,
+              allowResume: true,
+              canResume: true,
             })
             workspace.openSession({
               parentSessionId,
@@ -2093,9 +3032,27 @@ window.__ModuleLoader__.load({
 
       const summary = useSessions ? useSessions(state => (childId ? state.byId[childId] : undefined)) : undefined
       const status = useSessionStatus ? useSessionStatus(value => (childId ? value.get(childId) : undefined)) : undefined
-      const running = status?.running ?? summary?.running ?? false
+      const liveSession = useHubLiveSession(childId)
+      const running = status?.running ?? summary?.running ?? Boolean(liveSession?.running)
+      const pendingPerm = liveSession?.pendingPermission || null
       const timing = summary?.projectionValues?.subagentTiming
       const [stopping, setStopping] = React.useState(false)
+      const [resolvingPerm, setResolvingPerm] = React.useState(false)
+
+      const onResolvePerm = async (e, decision, optionId = '') => {
+        e.stopPropagation()
+        if (!childId || resolvingPerm) return
+        setResolvingPerm(true)
+        try {
+          await request(API_RESOLVE_PERMISSION, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ childId, decision, optionId }),
+          })
+        } catch {} finally {
+          setResolvingPerm(false)
+        }
+      }
 
       React.useEffect(() => {
         if (!childId || !sessions?.refreshProjections) return undefined
@@ -2130,7 +3087,7 @@ window.__ModuleLoader__.load({
         : phase === 'start'
           ? '正在建立子会话'
           : (round > 1 ? `同会话续派 R${round}` : '已委派')
-      const activity = running ? '运行中' : summary ? '已完成' : '已委派'
+      const activity = pendingPerm ? '待审批' : (running ? '运行中' : summary ? '已完成' : '已委派')
 
       const onStop = async (e) => {
         e.stopPropagation()
@@ -2147,36 +3104,59 @@ window.__ModuleLoader__.load({
         }
       }
 
-      return h('div', { className: 'acpAgentCallWrap' },
-        h(open ? 'button' : 'div', {
-          className: 'acpAgentCall',
-          ...(open ? { type: 'button', onClick: open, title: `点击打开 ${label} 实时子会话` } : {}),
-        },
-        h('span', { className: 'acpAgentMark', 'aria-hidden': 'true' },
-          h('img', { src: `/api/acp-hub.icon?id=${encodeURIComponent(agentId)}`, alt: '' })),
-        h('span', { className: 'acpAgentCopy' },
-          h('span', { className: 'acpAgentName' },
-            label,
-            h('span', { className: 'acpAgentBadge' }, phaseBadge)),
-          h('span', { className: 'acpAgentMeta' },
-            model
-              ? `${formatModelDisplay(model)}${childId ? ` · ${childId.slice(0, 22)}` : ''}`
-              : (childId ? childId.slice(0, 30) : `@${agentId}`))),
-        h('span', { className: 'acpAgentRight' },
-          h('span', { className: 'acpAgentStatCol' },
-            h('span', { className: 'acpAgentStatus' + (running ? ' running' : '') },
-              running ? h('span', { className: 'acpAgentPulse', 'aria-hidden': 'true' }) : null,
-              activity),
-            duration ? h('span', { className: 'acpAgentDuration' }, `累计 ${duration}`) : null),
-          running && childId
-            ? h('button', {
-              type: 'button',
-              className: 'acpAgentStopBtn',
-              disabled: stopping,
-              onClick: onStop,
-              title: '中止该 ACP 子进程',
-            }, stopping ? '停止中' : '停止')
-            : null)))
+      return h('div', { style: { display: 'flex', flexDirection: 'column', width: '100%' } },
+        h('div', { className: 'acpAgentCallWrap' },
+          h(open ? 'button' : 'div', {
+            className: 'acpAgentCall',
+            ...(open ? { type: 'button', onClick: open, title: `点击打开 ${label} 实时子会话` } : {}),
+          },
+          h('span', { className: 'acpAgentMark', 'aria-hidden': 'true' },
+            h('img', { src: `/api/acp-hub.icon?id=${encodeURIComponent(agentId)}`, alt: '' })),
+          h('span', { className: 'acpAgentCopy' },
+            h('span', { className: 'acpAgentName' },
+              label,
+              h('span', { className: 'acpAgentBadge' }, phaseBadge),
+              pendingPerm
+                ? h('span', { className: 'acpStBadge acpStBlocked' },
+                  h('span', { className: 'acpStDot', 'aria-hidden': 'true' }), '待审批')
+                : null),
+            h('span', { className: 'acpAgentMeta' },
+              model
+                ? `${formatModelDisplay(model)}${childId ? ` · ${childId.slice(0, 22)}` : ''}`
+                : (childId ? childId.slice(0, 30) : `@${agentId}`))),
+          h('span', { className: 'acpAgentRight' },
+            h('span', { className: 'acpAgentStatCol' },
+              h('span', { className: 'acpAgentStatus' + (running ? ' running' : '') },
+                running && !pendingPerm ? h('span', { className: 'acpAgentPulse', 'aria-hidden': 'true' }) : null,
+                activity),
+              duration ? h('span', { className: 'acpAgentDuration' }, `累计 ${duration}`) : null),
+            running && childId
+              ? h('button', {
+                type: 'button',
+                className: 'acpAgentStopBtn',
+                disabled: stopping,
+                onClick: onStop,
+                title: '中止该 ACP 子进程',
+              }, stopping ? '停止中' : '停止')
+              : null))),
+        pendingPerm
+          ? h('div', { className: 'acpAgentPermStrip', role: 'alertdialog', 'aria-label': 'ACP 子任务待审批' },
+            h('span', { style: { minWidth: 0, flex: 1 } },
+              `⚠ ${label} 请求权限：${pendingPerm.toolKind || 'tool'} · ${pendingPerm.toolTitle || '受保护操作'}`),
+            h('div', { style: { display: 'inline-flex', gap: '6px', flex: 'none' } },
+              h('button', {
+                type: 'button',
+                className: 'acpInPermBtn acpInPermBtnAllow',
+                disabled: resolvingPerm,
+                onClick: e => void onResolvePerm(e, 'allow'),
+              }, '允许'),
+              h('button', {
+                type: 'button',
+                className: 'acpInPermBtn acpInPermBtnReject',
+                disabled: resolvingPerm,
+                onClick: e => void onResolvePerm(e, 'reject'),
+              }, '拒绝')))
+          : null)
     }
 
     /* ---------------------------------------------------------------------- */
@@ -2230,6 +3210,7 @@ window.__ModuleLoader__.load({
         ...options.map(opt => ({
           value: opt.value,
           label: opt.name || opt.value,
+          ...(opt.groupName || opt.group ? { group: opt.groupName || opt.group } : {}),
         })),
       ]
       return h(HubSelect, {
@@ -2350,6 +3331,7 @@ window.__ModuleLoader__.load({
               searchable: false,
               options: [
                 { value: 'allow', label: '后台自动放行', code: 'allow' },
+                { value: 'ask-write', label: '只读放行 / 写与命令拦截', code: 'ask-write' },
                 { value: 'reject', label: '安全拒绝', code: 'reject' },
               ],
               onChange: onFallbackChange,
@@ -2362,6 +3344,7 @@ window.__ModuleLoader__.load({
           searchable: false,
           options: [
             { value: 'allow', label: '自动批准', code: 'allow_once / allow_always', description: '后台委派免卡死放行工具调用' },
+            { value: 'ask-write', label: '只读自动放行（Supervised）', code: 'ask-write', description: '自动放行读取/检索，拒绝高风险写入与命令' },
             { value: 'reject', label: '默认拒绝', code: 'reject', description: '遇到需审批动作立即拒绝' },
           ],
           onChange: onFallbackChange,
@@ -2835,6 +3818,35 @@ window.__ModuleLoader__.load({
 
       const [catalogs, setCatalogs] = React.useState({})
       const [inspections, setInspections] = React.useState({})
+      const [recentSessions, setRecentSessions] = React.useState([])
+      const [followupTarget, setFollowupTarget] = React.useState('')
+      const [followupPrompt, setFollowupPrompt] = React.useState('')
+      const [followupSending, setFollowupSending] = React.useState(false)
+      const [rowModels, setRowModels] = React.useState({})
+      const [rowReasoning, setRowReasoning] = React.useState({})
+      const rowModelsRef = React.useRef({})
+      const ensureRowModels = React.useCallback(async (agentId) => {
+        if (!agentId) return
+        if (rowModelsRef.current[agentId]) return
+        try {
+          const res = await request(`${API_CATALOG}?id=${encodeURIComponent(agentId)}`)
+          const models = Array.isArray(res?.catalog?.models) ? res.catalog.models : []
+          const reasoning = Array.isArray(res?.catalog?.reasoning) ? res.catalog.reasoning : []
+          const normalized = models
+            .map(m => ({ value: String(m?.value ?? m?.name ?? ''), name: String(m?.name ?? m?.value ?? '') }))
+            .filter(m => m.value)
+          const normalizedReasoning = reasoning
+            .map(r => ({ value: String(r?.value ?? r?.name ?? ''), name: String(r?.name ?? r?.value ?? '') }))
+            .filter(r => r.value)
+          rowModelsRef.current[agentId] = normalized
+          setRowModels(prev => ({ ...prev, [agentId]: normalized }))
+          setRowReasoning(prev => ({ ...prev, [agentId]: normalizedReasoning }))
+        } catch {
+          rowModelsRef.current[agentId] = []
+          setRowModels(prev => ({ ...prev, [agentId]: [] }))
+          setRowReasoning(prev => ({ ...prev, [agentId]: [] }))
+        }
+      }, [])
 
       const loadCatalog = React.useCallback(async (agentId, force = false, targetModel = '') => {
         if (!agentId) return null
@@ -2874,6 +3886,7 @@ window.__ModuleLoader__.load({
           setAgents(list)
           setPromptBudget(stateBody.promptBudget || null)
           setActiveRuns(stateBody.activeRuns || [])
+          setRecentSessions(stateBody.recentSessions || [])
           setHostMcps(stateBody.hostMcpCandidates || [])
           setPresets(presetsBody.presets || [])
           setSelectedId((prev) => {
@@ -2888,6 +3901,13 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => { void loadAll() }, [loadAll])
       React.useEffect(() => (bus ? bus.subscribe(() => void loadAll()) : undefined), [bus, loadAll])
+
+      const liveSessions = useHubLiveSessions()
+      React.useEffect(() => {
+        if (liveSessions.length > 0) {
+          setRecentSessions(liveSessions.slice(0, 16))
+        }
+      }, [liveSessions])
 
       const selectedAgent = React.useMemo(
         () => (agents || []).find(a => a.id === selectedId) || null,
@@ -3091,6 +4111,7 @@ window.__ModuleLoader__.load({
                 name: preset.name,
                 command: preset.command,
                 args: preset.args || [],
+                env: preset.env || {},
                 permission: preset.permission || 'allow',
                 whenToUse: preset.whenToUse || '',
                 enabled: true,
@@ -3127,6 +4148,97 @@ window.__ModuleLoader__.load({
           setError(String(err?.message ?? err))
         } finally {
           setSaving(false)
+        }
+      }
+
+      const [creatingSession, setCreatingSession] = React.useState(false)
+      const [syncingProfile, setSyncingProfile] = React.useState(false)
+      const [pendingDeleteId, setPendingDeleteId] = React.useState('')
+      const [newSessionOpen, setNewSessionOpen] = React.useState(false)
+      const [newSessionPrompt, setNewSessionPrompt] = React.useState('')
+      const [newSessionLocation, setNewSessionLocation] = React.useState('project')
+      const [newSessionAgentId, setNewSessionAgentId] = React.useState('')
+      const [newSessionModel, setNewSessionModel] = React.useState('')
+      const [newSessionReasoning, setNewSessionReasoning] = React.useState('')
+      // Dual-column run config (engine | model, plus a reasoning column), Vibex-style.
+      const draftAgents = React.useMemo(
+        () => (agents || []).filter(a => a.enabled !== false),
+        [agents],
+      )
+      const draftAgent = draftAgents.find(a => a.id === newSessionAgentId)
+        || draftAgents.find(a => a.id === (selectedAgent?.id || ''))
+        || draftAgents[0]
+        || null
+      const draftAgentId = draftAgent?.id || ''
+      React.useEffect(() => {
+        if (!newSessionOpen || !draftAgentId) return
+        void ensureRowModels(draftAgentId)
+      }, [newSessionOpen, draftAgentId, ensureRowModels])
+      const draftModelOptions = rowModels[draftAgentId] || []
+      const draftReasoningOptions = rowReasoning[draftAgentId] || []
+      const draftModelValue = newSessionModel || draftAgent?.model || ''
+      const draftReasoningValue = newSessionReasoning || draftAgent?.reasoning || ''
+      const handleCreateSession = async () => {
+        if (!draftAgent || creatingSession) return
+        const firstPrompt = newSessionPrompt.trim()
+        if (!firstPrompt) {
+          setError('请输入第一条消息：新会话需要一条真实提问，否则 DSH 会把它当作空白会话而不显示正文。')
+          return
+        }
+        setCreatingSession(true)
+        setError('')
+        try {
+          const res = await request(API_CREATE_SESSION, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              agentId: draftAgent.id,
+              model: draftModelValue,
+              reasoning: draftReasoningValue,
+              cwd: draft?.cwd || draftAgent.cwd || '',
+              location: newSessionLocation,
+            }),
+          })
+          if (!res?.ok || !res.childId) {
+            setError(String(res?.error || '创建会话失败'))
+            return
+          }
+          seedSessionInfoCache(res.childId, res.session)
+          // Drive the first real turn through the same followup path every working
+          // session uses, so the transcript is produced by AcpMirrorStream (real user +
+          // assistant events) rather than synthetic ones the projection may not accept.
+          const started = await request(API_FOLLOWUP, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ childId: res.childId, prompt: firstPrompt, notifyParent: false }),
+          })
+          if (!started?.ok) {
+            setError(String(started?.error || '首轮发送失败'))
+            return
+          }
+          setNewSessionOpen(false)
+          setNewSessionPrompt('')
+          const workspace = runtimeCtx?.get?.('uiWorkspace')
+          const sessions = runtimeCtx?.get?.('sessions')
+          if (typeof workspace?.openSession === 'function') {
+            // Backend flushes the opening `user/message` before `/api/acp-hub.followup` returns,
+            // so a single refresh + open navigates cleanly without timed focus-stealing retries.
+            try {
+              if (typeof sessions?.refreshList === 'function') await sessions.refreshList()
+            } catch {}
+            try {
+              if (typeof sessions?.refreshProjections === 'function') {
+                await sessions.refreshProjections(res.childId)
+              }
+            } catch {}
+            try { workspace.openSession(res.childId) } catch {}
+          } else {
+            setNote(`已创建 ACP 会话并发送首轮：${res.childId}`)
+          }
+        } catch (err) {
+          setError(String(err?.message ?? err))
+        } finally {
+          setCreatingSession(false)
         }
       }
 
@@ -3204,11 +4316,38 @@ window.__ModuleLoader__.load({
                 activeRuns.length > 0
                   ? h('span', { className: 'acpHubPill acpHubPillBrand' }, `运行中 ${activeRuns.length}`)
                   : null)),
-            h('button', {
-              type: 'button',
-              className: 'acpHubBtn acpHubBtnPrimary acpHubBtnSm',
-              onClick: () => { setAddingMode(true); setError(''); setNote('') },
-            }, '+ 添加')),
+            h('div', { style: { display: 'flex', gap: '6px', flex: 'none' } },
+              h('button', {
+                type: 'button',
+                className: 'acpHubBtn acpHubBtnSm',
+                title: '把 desktop profile 的 llm-pi-ai / llm-deepseek 模型配置同步到 acp profile',
+                disabled: syncingProfile,
+                onClick: async () => {
+                  setSyncingProfile(true)
+                  setError('')
+                  try {
+                    const res = await request(API_SYNC_PROFILE, { method: 'POST' })
+                    if (!res.synced && res.reason) {
+                      setError(String(res.reason))
+                    } else if (!res.synced) {
+                      setNote('desktop profile 中未找到可同步的 llm-pi-ai / llm-deepseek 配置项')
+                    } else {
+                      setNote(res.changed
+                        ? `已同步 ${(res.syncedIds || []).join('、') || '模型配置'} 到 acp profile（重启 ACP 会话后生效）`
+                        : `acp profile 模型配置已是最新（已核对 ${(res.syncedIds || []).join('、')}）`)
+                    }
+                  } catch (syncErr) {
+                    setError(String(syncErr?.message ?? syncErr))
+                  } finally {
+                    setSyncingProfile(false)
+                  }
+                },
+              }, syncingProfile ? '同步中…' : '同步模型'),
+              h('button', {
+                type: 'button',
+                className: 'acpHubBtn acpHubBtnPrimary acpHubBtnSm',
+                onClick: () => { setAddingMode(true); setError(''); setNote('') },
+              }, '+ 添加'))),
 
           h('div', { className: 'acpHubSearchWrap' },
             h('input', {
@@ -3251,7 +4390,181 @@ window.__ModuleLoader__.load({
             agents !== null && filteredAgents.length === 0
               ? h('div', { style: { padding: '16px 10px', textAlign: 'center', color: 'var(--dsw-alias-label-secondary)', fontSize: '12px' } },
                 search ? '没有匹配的智能体' : '尚未添加任何 ACP 智能体')
-              : null)),
+              : null,
+
+            recentSessions.length > 0
+              ? h('div', { style: { marginTop: '12px', paddingTop: '10px', borderTop: '1px solid var(--dsw-alias-border-l2)' } },
+                h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 6px 6px', fontSize: '11.5px', fontWeight: 600, color: 'var(--dsw-alias-label-secondary)' } },
+                  h('span', null, '运行中 / 最近 ACP 会话（点击查看）'),
+                  h('button', {
+                    type: 'button',
+                    className: 'acpInPendingCancel',
+                    onClick: () => void loadAll(selectedId),
+                  }, '刷新')),
+                recentSessions.map(sess => h('div', {
+                  key: sess.childId,
+                  className: 'acpHubRow',
+                  title: `点击打开 ${sess.childId}`,
+                  onClick: () => {
+                    seedSessionInfoCache(sess.childId, sess)
+                    const workspace = runtimeCtx?.get?.('uiWorkspace')
+                    if (!workspace?.openSession) return
+                    if (sess.parentSessionId && !sess.standalone) {
+                      workspace.openSession({
+                        parentSessionId: sess.parentSessionId,
+                        childSessionId: sess.childId,
+                        mode: 'one-shot',
+                      })
+                    } else {
+                      workspace.openSession(sess.childId)
+                    }
+                  },
+                },
+                h('span', { className: 'acpHubAvatar', style: { width: '22px', height: '22px' } },
+                  h('img', { src: `/api/acp-hub.icon?id=${encodeURIComponent(sess.agentId || 'antigravity')}`, alt: '' })),
+                h('div', { className: 'acpHubRowBody' },
+                  h('div', { className: 'acpHubRowTop' },
+                    h('span', { className: 'acpHubRowName', style: { fontSize: '12px' } }, sess.label),
+                    h('span', {
+                      className: `acpStBadge ${(SESSION_STATUS_META[sess.status || (sess.running ? 'working' : 'idle')] || SESSION_STATUS_META.idle).cls}`,
+                    },
+                    h('span', { className: 'acpStDot', 'aria-hidden': 'true' }),
+                    `${(SESSION_STATUS_META[sess.status || (sess.running ? 'working' : 'idle')] || SESSION_STATUS_META.idle).label} R${sess.turn || 1}`),
+                    sess.warm
+                      ? h('span', { className: 'acpCkWarm', title: '进程保持热连接' }, '热')
+                      : (sess.hibernated ? h('span', { className: 'acpCkWarm', style: { background: 'var(--dsw-alias-bg-module-platform)', color: 'var(--dsw-alias-label-tertiary, #8a8f98)' } }, '眠') : null)),
+                  h('div', { className: 'acpHubRowMeta' },
+                    h('span', null, `${sess.model ? formatModelDisplay(sess.model) : '默认'} · ${sess.childId.slice(12, 20)}`))),
+                // Per-row controls so a session can be stopped / re-routed from the panel even
+                // when its own composer chrome is not the active surface.
+                h('div', {
+                  style: { display: 'flex', alignItems: 'center', gap: '4px', flex: 'none' },
+                  onClick: e => e.stopPropagation(),
+                },
+                sess.running
+                  ? h('button', {
+                    type: 'button',
+                    className: 'acpHubBtn acpHubBtnSm acpHubBtnDanger',
+                    title: '停止该会话当前这一轮',
+                    onClick: async () => {
+                      try {
+                        await request(API_CANCEL, {
+                          method: 'POST',
+                          headers: { 'content-type': 'application/json' },
+                          body: JSON.stringify({ childId: sess.childId }),
+                        })
+                      } catch {}
+                      void loadAll()
+                    },
+                  }, '停止')
+                  : null,
+                h('select', {
+                  className: 'acpHubRowSelect',
+                  title: '切换该会话的模型（下一轮生效）',
+                  value: sess.model || '',
+                  onFocus: () => void ensureRowModels(sess.agentId),
+                  onChange: async (e) => {
+                    const nextModel = e.target.value
+                    try {
+                      const res = await request(API_SET_SESSION_ROUTE, {
+                        method: 'POST',
+                        headers: { 'content-type': 'application/json' },
+                        body: JSON.stringify({ childId: sess.childId, agentId: sess.agentId, model: nextModel }),
+                      })
+                      if (!res?.ok) setError(String(res?.error || '切换失败'))
+                    } catch (routeErr) {
+                      setError(String(routeErr?.message ?? routeErr))
+                    }
+                    void loadAll()
+                  },
+                },
+                h('option', { value: '' }, '默认模型'),
+                (rowModels[sess.agentId] || []).map(m => h('option', {
+                  key: m.value || m.name,
+                  value: m.value || m.name,
+                }, shortModelName(m.name || m.value)))),
+                h('button', {
+                  type: 'button',
+                  className: pendingDeleteId === sess.childId
+                    ? 'acpHubBtn acpHubBtnXs acpHubBtnDanger'
+                    : 'acpHubBtn acpHubBtnXs',
+                  title: pendingDeleteId === sess.childId
+                    ? '再次点击确认永久删除（不可恢复）'
+                    : '永久删除该 ACP 会话（需二次确认）',
+                  onClick: async () => {
+                    if (pendingDeleteId !== sess.childId) {
+                      setPendingDeleteId(sess.childId)
+                      return
+                    }
+                    setPendingDeleteId('')
+                    try {
+                      await request(API_DELETE_SESSION, {
+                        method: 'POST',
+                        headers: { 'content-type': 'application/json' },
+                        body: JSON.stringify({ childId: sess.childId }),
+                      })
+                      hubLiveStore.remove(sess.childId)
+                      const sessionsSvc = runtimeCtx?.get?.('sessions')
+                      if (typeof sessionsSvc?.refreshList === 'function') {
+                        void sessionsSvc.refreshList().catch(() => {})
+                      }
+                    } catch (delErr) {
+                      setError(String(delErr?.message ?? delErr))
+                    }
+                    void loadAll()
+                  },
+                }, pendingDeleteId === sess.childId ? '确认删除？' : '×')))))
+              : null),
+          recentSessions.length > 0
+            ? h('details', { className: 'acpRailFallback' },
+              h('summary', null, '兜底追问（不依赖会话输入框）'),
+              h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '8px' } },
+                h('select', {
+                  className: 'acpDraftSelect',
+                  value: followupTarget,
+                  onChange: e => setFollowupTarget(e.target.value),
+                },
+                h('option', { value: '' }, '选择最近会话…'),
+                recentSessions.map(s => h('option', { key: s.childId, value: s.childId },
+                  `${s.title || s.label} · ${s.model ? formatModelDisplay(s.model) : '默认'} · ${s.childId.slice(12, 20)}`))),
+                h('textarea', {
+                  className: 'acpHubTextarea',
+                  style: { minHeight: '56px' },
+                  rows: 2,
+                  value: followupPrompt,
+                  placeholder: '输入要发送给该会话的内容…',
+                  disabled: followupSending,
+                  onChange: e => setFollowupPrompt(e.target.value),
+                }),
+                h('button', {
+                  type: 'button',
+                  className: 'acpHubBtn acpHubBtnPrimary acpHubBtnSm',
+                  disabled: followupSending || !followupTarget || !followupPrompt.trim(),
+                  onClick: async () => {
+                    if (!followupTarget || !followupPrompt.trim()) return
+                    setFollowupSending(true)
+                    setError('')
+                    try {
+                      const res = await request(API_FOLLOWUP, {
+                        method: 'POST',
+                        headers: { 'content-type': 'application/json' },
+                        body: JSON.stringify({
+                          childId: followupTarget,
+                          prompt: followupPrompt.trim(),
+                          notifyParent: false,
+                        }),
+                      })
+                      if (!res?.ok) setError(String(res?.error || '发送失败'))
+                      else { setFollowupPrompt(''); setNote('已发送，正在等待该会话回复…') }
+                    } catch (err) {
+                      setError(String(err?.message ?? err))
+                    } finally {
+                      setFollowupSending(false)
+                      void loadAll()
+                    }
+                  },
+                }, followupSending ? '发送中…' : '发送追问')))
+            : null),
 
         /* Right Detail Inspector */
         h('div', { className: 'acpHubMain' },
@@ -3291,6 +4604,13 @@ window.__ModuleLoader__.load({
 
                   h('div', { className: 'acpHubHeroActions' },
                     note ? h('span', { className: 'acpHubNoteOk' }, note) : null,
+                    h('button', {
+                      type: 'button',
+                      className: 'acpHubBtn acpHubBtnPrimary',
+                      disabled: creatingSession || !selectedAgent.ready || !selectedAgent.enabled,
+                      onClick: () => { setError(''); setNote(''); setNewSessionOpen(v => !v) },
+                      title: '新建一个可自由切换引擎与模型的独立 ACP 会话（需输入第一条消息）',
+                    }, creatingSession ? '创建中…' : '+ 新建对话'),
                     h('button', {
                       type: 'button',
                       className: 'acpHubBtn',
@@ -3349,6 +4669,97 @@ window.__ModuleLoader__.load({
                   h('div', { className: activeTab === 'native' ? 'acpHubContainerWide' : 'acpHubContainer' },
                     error ? h('div', { className: 'acpHubAlertErr' }, error) : null,
                     cat?.error ? h('div', { className: 'acpHubAlertErr' }, `ACP 握手探测提示：${cat.error}`) : null,
+                    newSessionOpen
+                      ? h('div', { className: 'acpHubSection', style: { borderColor: 'var(--dsw-alias-state-business-primary, #4176e6)' } },
+                        h('div', { className: 'acpHubSectionHead' },
+                          h('div', null,
+                            h('h3', { className: 'acpHubSectionTitle' }, '新建 Agent 会话'),
+                            h('p', { className: 'acpHubSectionDesc' },
+                              '先选位置与运行配置，再输入第一条任务；会话随这条任务一起产生。'))),
+                        // Vibex-style placement
+                        h('div', { className: 'acpDraftRow' },
+                          h('span', { className: 'acpDraftLabel' }, '位置'),
+                          h('div', { className: 'acpDraftSeg' },
+                            h('button', {
+                              type: 'button',
+                              className: 'acpDraftSegBtn' + (newSessionLocation === 'project' ? ' acpDraftSegOn' : ''),
+                              onClick: () => setNewSessionLocation('project'),
+                            }, '本地项目'),
+                            h('button', {
+                              type: 'button',
+                              className: 'acpDraftSegBtn' + (newSessionLocation === 'ad-hoc' ? ' acpDraftSegOn' : ''),
+                              onClick: () => setNewSessionLocation('ad-hoc'),
+                            }, '临时会话')),
+                          h('span', { className: 'acpHubHint' },
+                            newSessionLocation === 'ad-hoc'
+                              ? '不属于任何项目，适合一次性提问或试跑；仍会保存历史。'
+                              : '归入当前工作区项目分组，可在侧栏按项目找到。')),
+                        // Dual-column run config: engine | model, then reasoning
+                        h('div', { className: 'acpDraftRow' },
+                          h('span', { className: 'acpDraftLabel' }, '运行配置'),
+                          h('div', { className: 'acpDraftCols' },
+                            h('select', {
+                              className: 'acpDraftSelect',
+                              value: draftAgentId,
+                              onChange: (e) => {
+                                setNewSessionAgentId(e.target.value)
+                                setNewSessionModel('')
+                                setNewSessionReasoning('')
+                                void ensureRowModels(e.target.value)
+                              },
+                            },
+                            draftAgents.map(a => h('option', { key: a.id, value: a.id }, a.name || a.id))),
+                            h('select', {
+                              className: 'acpDraftSelect',
+                              value: draftModelValue,
+                              onChange: e => setNewSessionModel(e.target.value),
+                            },
+                            h('option', { value: '' }, '默认模型'),
+                            draftModelOptions.map(m => h('option', {
+                              key: m.value || m.name,
+                              value: m.value || m.name,
+                            }, shortModelName(m.name || m.value)))),
+                            h('select', {
+                              className: 'acpDraftSelect',
+                              value: draftReasoningValue,
+                              onChange: e => setNewSessionReasoning(e.target.value),
+                              title: '思考档位（不支持时自动降级）',
+                            },
+                            h('option', { value: '' }, '默认思考'),
+                            draftReasoningOptions.map(r => h('option', {
+                              key: r.value || r.name,
+                              value: r.value || r.name,
+                            }, r.name || r.value))))),
+                        h('textarea', {
+                          className: 'acpHubTextarea',
+                          rows: 3,
+                          value: newSessionPrompt,
+                          placeholder: '输入第一条任务，例如：读一下当前目录结构并总结这个项目。',
+                          disabled: creatingSession,
+                          onChange: e => setNewSessionPrompt(e.target.value),
+                          onKeyDown: (e) => {
+                            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                              e.preventDefault()
+                              void handleCreateSession()
+                            }
+                          },
+                        }),
+                        h('div', { style: { display: 'flex', gap: '8px', marginTop: '10px' } },
+                          h('button', {
+                            type: 'button',
+                            className: 'acpHubBtn acpHubBtnPrimary',
+                            disabled: creatingSession || !newSessionPrompt.trim(),
+                            onClick: () => void handleCreateSession(),
+                          }, creatingSession ? '创建并发送中…' : '创建并发送'),
+                          h('button', {
+                            type: 'button',
+                            className: 'acpHubBtn',
+                            disabled: creatingSession,
+                            onClick: () => { setNewSessionOpen(false); setNewSessionPrompt('') },
+                          }, '取消')),
+                        h('p', { className: 'acpHubHint', style: { marginTop: '8px' } },
+                          '必须带第一条消息：DSH 会把没有用户提问的会话视为空白会话，从而只显示标题、不渲染正文。'))
+                      : null,
 
                     activeTab === 'model'
                       ? h(React.Fragment, null,
@@ -3653,9 +5064,748 @@ window.__ModuleLoader__.load({
       return null
     }
 
+    /* ---------------------------------------------------------------------- */
+    /* Native DSH Sidebar Row Decorations & Conversation Header Handoff       */
+    /* ---------------------------------------------------------------------- */
+
+    function SidebarSessionLeading({ sessionId }) {
+      const sid = typeof sessionId === 'string' ? sessionId : ''
+      const isAcp = sid.startsWith('session-acp-')
+      const live = useHubLiveSession(isAcp ? sid : '')
+      if (!isAcp) return null
+      const agentId = live?.agentId || sessionInfoCache.get(sid)?.agentId || 'antigravity'
+      const title = live?.label ? `ACP · ${live.label}` : 'ACP 会话'
+      return h('span', { className: 'acpSideIcon', title, 'aria-hidden': 'true' },
+        h('img', { src: `/api/acp-hub.icon?id=${encodeURIComponent(agentId)}`, alt: '' }))
+    }
+
+    function SidebarSessionTrailing({ sessionId }) {
+      const sid = typeof sessionId === 'string' ? sessionId : ''
+      const isAcp = sid.startsWith('session-acp-')
+      const live = useHubLiveSession(isAcp ? sid : '')
+      if (!isAcp || !live) return null
+      const status = live.status || (live.running ? 'working' : 'idle')
+      const showStatus = status === 'blocked' || status === 'working' || status === 'done' || status === 'error'
+      const meta = SESSION_STATUS_META[status] || SESSION_STATUS_META.idle
+      if (!showStatus && !live.warm) return null
+      return h('span', { className: 'acpSideTrail' },
+        showStatus
+          ? h('span', { className: `acpSidePill ${meta.cls}`, title: `ACP 状态：${meta.label}` },
+            h('span', { className: 'acpStDot', 'aria-hidden': 'true' }),
+            status === 'blocked' ? '审批' : meta.label)
+          : null,
+        live.warm && !showStatus
+          ? h('span', { className: 'acpCkWarm', title: 'ACP 热连接在线' }, '热')
+          : null)
+    }
+
+    function ConversationHeaderUtility({ sessionId }) {
+      ensureStylesInjected()
+      const sid = typeof sessionId === 'string' ? sessionId : ''
+      const isAcp = sid.startsWith('session-acp-')
+      const live = useHubLiveSession(isAcp ? sid : '')
+      const allLiveSessions = useHubLiveSessions()
+      const [open, setOpen] = React.useState(false)
+      const [engines, setEngines] = React.useState(() => (Array.isArray(unifiedCatalogCache.engines) ? unifiedCatalogCache.engines : []))
+      const [targetAgent, setTargetAgent] = React.useState('')
+      const [targetModel, setTargetModel] = React.useState('')
+      const [handoffPrompt, setHandoffPrompt] = React.useState('')
+      const [submitting, setSubmitting] = React.useState(false)
+      const [hibernating, setHibernating] = React.useState(false)
+      const [err, setErr] = React.useState('')
+      const [popPos, setPopPos] = React.useState({ top: 48, right: 16 })
+      const btnRef = React.useRef(null)
+      const popRef = React.useRef(null)
+
+      React.useEffect(() => {
+        if (!open || isAcp) return undefined
+        let alive = true
+        void fetchUnifiedCatalogCached(false).then((list) => {
+          if (!alive) return
+          setEngines(list)
+          if (!targetAgent && list.length > 0) {
+            const preferred = list.find(e => e.agentId === 'antigravity' && e.ready) || list.find(e => e.ready) || list[0]
+            if (preferred) setTargetAgent(preferred.agentId)
+          }
+        })
+        return () => { alive = false }
+      }, [open, isAcp, targetAgent])
+
+      React.useEffect(() => {
+        if (!open || typeof window === 'undefined') return undefined
+        const onDown = (e) => {
+          if (popRef.current?.contains(e.target) || btnRef.current?.contains(e.target)) return
+          setOpen(false)
+        }
+        const onKey = (e) => { if (e.key === 'Escape') setOpen(false) }
+        window.addEventListener('mousedown', onDown)
+        window.addEventListener('keydown', onKey)
+        return () => {
+          window.removeEventListener('mousedown', onDown)
+          window.removeEventListener('keydown', onKey)
+        }
+      }, [open])
+
+      if (!sid) return null
+
+      const openRightConsole = () => {
+        try {
+          const sr = runtimeCtx?.get?.('sidebarRight')
+          if (typeof sr?.openTab === 'function') sr.openTab(ACP_RIGHT_TAB_KIND)
+        } catch {}
+      }
+
+      // On ACP sessions: show quick right-console toggle + 1-click hibernate
+      if (isAcp) {
+        return h('span', { className: 'acpHdrWrap', style: { gap: '6px' } },
+          h('button', {
+            type: 'button',
+            className: 'acpHdrBtn',
+            title: '在右侧栏打开 ACP 控制台（实时状态、快照与 Diff 回滚）',
+            onClick: openRightConsole,
+          }, 'ACP 面板'),
+          live?.warm && !live?.running
+            ? h('button', {
+              type: 'button',
+              className: 'acpHdrBtn',
+              disabled: hibernating,
+              title: '立即休眠该 ACP 子进程并释放内存（下次发消息自动唤醒）',
+              onClick: async () => {
+                setHibernating(true)
+                try {
+                  await request(API_HIBERNATE, {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({ childId: sid }),
+                  })
+                } catch {} finally {
+                  setHibernating(false)
+                }
+              },
+            }, hibernating ? '休眠中…' : '休眠 ACP')
+            : null)
+      }
+
+      // On regular DSH main sessions: 1-click "移交 ACP" + live child-task badge
+      const childTasks = allLiveSessions.filter(s => s.parentSessionId === sid || s.handoffFromSessionId === sid)
+      const blockedCount = childTasks.filter(s => s.status === 'blocked' || Boolean(s.pendingPermission)).length
+      const runningCount = childTasks.filter(s => s.running || s.status === 'working').length
+      const selectedEng = engines.find(e => e.agentId === targetAgent) || engines[0] || null
+      const modelOptions = Array.isArray(selectedEng?.models) ? selectedEng.models : []
+
+      const toggleOpen = () => {
+        if (!open && btnRef.current && typeof btnRef.current.getBoundingClientRect === 'function') {
+          const rect = btnRef.current.getBoundingClientRect()
+          const right = Math.max(12, Math.round((window.innerWidth || 1200) - rect.right))
+          setPopPos({ top: Math.round(rect.bottom + 6), right })
+        }
+        setErr('')
+        setOpen(v => !v)
+      }
+
+      const handleHandoff = async () => {
+        if (submitting) return
+        setSubmitting(true)
+        setErr('')
+        try {
+          const res = await request(API_HANDOFF, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              sourceSessionId: sid,
+              agentId: selectedEng?.agentId || targetAgent || '',
+              model: targetModel || '',
+              prompt: handoffPrompt.trim(),
+            }),
+          })
+          if (res?.session) {
+            seedSessionInfoCache(res.childId, res.session)
+            hubLiveStore.upsert(res.session)
+          }
+          setOpen(false)
+          setHandoffPrompt('')
+          const workspace = runtimeCtx?.get?.('uiWorkspace')
+          const sessions = runtimeCtx?.get?.('sessions')
+          try { if (typeof sessions?.refreshList === 'function') await sessions.refreshList() } catch {}
+          try { if (typeof sessions?.refreshProjections === 'function') await sessions.refreshProjections(res.childId) } catch {}
+          try { if (typeof workspace?.openSession === 'function') workspace.openSession(res.childId) } catch {}
+        } catch (handoffErr) {
+          setErr(String(handoffErr?.message ?? handoffErr))
+        } finally {
+          setSubmitting(false)
+        }
+      }
+
+      const popoverEl = open
+        ? h('div', {
+          ref: popRef,
+          className: 'acpHdrPop',
+          role: 'dialog',
+          'aria-label': '移交当前会话到 ACP',
+          style: { top: `${popPos.top}px`, right: `${popPos.right}px` },
+        },
+        h('div', { className: 'acpHdrPopHead' },
+          h('span', null, '移交当前会话到 ACP'),
+          h('button', { type: 'button', className: 'acpInPendingCancel', onClick: () => setOpen(false) }, '关闭')),
+        h('div', { className: 'acpHubHint', style: { marginBottom: '8px' } },
+          '自动提取当前 DSH 会话的 6 槽上下文（近期对话、计划、任务状态、关键文件、工具结果），在新独立 ACP 会话中无缝接续。'),
+        err ? h('div', { className: 'acpHubAlertErr', style: { marginBottom: '8px' } }, err) : null,
+        h('div', { className: 'acpHdrPopField' },
+          h('label', { className: 'acpHubLabel' }, '目标引擎'),
+          h('select', {
+            className: 'acpDraftSelect',
+            value: selectedEng?.agentId || '',
+            onChange: (e) => { setTargetAgent(e.target.value); setTargetModel('') },
+          },
+          engines.length === 0
+            ? h('option', { value: '' }, '默认 ACP 引擎')
+            : engines.map(eng => h('option', { key: eng.agentId, value: eng.agentId },
+              `${eng.name || eng.agentId}${eng.ready ? '' : ' (未就绪)'}`)))),
+        modelOptions.length > 0
+          ? h('div', { className: 'acpHdrPopField' },
+            h('label', { className: 'acpHubLabel' }, '目标模型（可选）'),
+            h('select', {
+              className: 'acpDraftSelect',
+              value: targetModel,
+              onChange: e => setTargetModel(e.target.value),
+            },
+            h('option', { value: '' }, '引擎默认模型'),
+            modelOptions.map(m => h('option', { key: m.value || m.name, value: m.value || m.name },
+              shortModelName(m.name || m.value)))))
+          : null,
+        h('div', { className: 'acpHdrPopField' },
+          h('label', { className: 'acpHubLabel' }, '接力说明（可选）'),
+          h('textarea', {
+            className: 'acpHubTextarea',
+            style: { minHeight: '58px' },
+            rows: 2,
+            value: handoffPrompt,
+            placeholder: '留空则自动承接当前进度；或输入下一步明确指示…',
+            disabled: submitting,
+            onChange: e => setHandoffPrompt(e.target.value),
+          })),
+        h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: '8px' } },
+          h('button', { type: 'button', className: 'acpHubBtn acpHubBtnSm', disabled: submitting, onClick: () => setOpen(false) }, '取消'),
+          h('button', {
+            type: 'button',
+            className: 'acpHubBtn acpHubBtnPrimary acpHubBtnSm',
+            disabled: submitting,
+            onClick: () => void handleHandoff(),
+          }, submitting ? '移交中…' : '携带上下文移交')))
+        : null
+
+      return h('span', { className: 'acpHdrWrap', style: { gap: '6px' } },
+        (blockedCount > 0 || runningCount > 0 || childTasks.length > 0)
+          ? h('button', {
+            type: 'button',
+            className: 'acpHdrBtn',
+            title: '打开右侧栏 ACP 子任务总控台',
+            onClick: openRightConsole,
+          },
+          blockedCount > 0
+            ? h('span', { className: 'acpStBadge acpStBlocked' }, h('span', { className: 'acpStDot' }), `待审批 ${blockedCount}`)
+            : (runningCount > 0
+              ? h('span', { className: 'acpStBadge acpStWorking' }, h('span', { className: 'acpStDot' }), `ACP ${runningCount}`)
+              : `ACP (${childTasks.length})`))
+          : null,
+        h('button', {
+          ref: btnRef,
+          type: 'button',
+          className: 'acpHdrBtn',
+          title: '将当前 DSH 会话上下文一键移交到外部 ACP 会话继续工作',
+          onClick: toggleOpen,
+        }, '移交 ACP'),
+        popoverEl && ReactDOM?.createPortal && typeof document !== 'undefined' && document.body
+          ? ReactDOM.createPortal(popoverEl, document.body)
+          : popoverEl)
+    }
+
+    /* ---------------------------------------------------------------------- */
+    /* Phase 3: Native Right Sidebar Console & Per-Turn Checkpoint Tail       */
+    /* ---------------------------------------------------------------------- */
+
+    const antigravityQuotaCache = { data: null, fetchedAt: 0 }
+
+    function formatQuotaResetTime(iso) {
+      if (!iso) return ''
+      const ts = Date.parse(iso)
+      if (!Number.isFinite(ts)) return ''
+      const d = new Date(ts)
+      const now = new Date()
+      const pad = n => String(n).padStart(2, '0')
+      const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`
+      const sameDay = d.getFullYear() === now.getFullYear()
+        && d.getMonth() === now.getMonth()
+        && d.getDate() === now.getDate()
+      if (sameDay) return `今日 ${hm} 重置`
+      return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm} 重置`
+    }
+
+    function formatQuotaGroupName(name) {
+      const s = String(name || '').trim()
+      if (/^gemini\b/i.test(s)) return 'Gemini 系列'
+      if (/claude.*gpt|gpt.*claude/i.test(s)) return 'Claude / GPT'
+      return s || '模型额度'
+    }
+
+    function formatQuotaWindowLabel(bucket) {
+      if (bucket?.window === '5h') return '5 小时额度'
+      if (bucket?.window === 'weekly') return '周额度'
+      return String(bucket?.name || bucket?.window || '额度')
+    }
+
+    function AntigravityQuotaCard() {
+      const [quota, setQuota] = React.useState(() => antigravityQuotaCache.data)
+      const [loading, setLoading] = React.useState(() => !antigravityQuotaCache.data)
+      const [err, setErr] = React.useState('')
+
+      const loadQuota = React.useCallback(async (force = false) => {
+        if (typeof fetch !== 'function') return
+        setLoading(true)
+        setErr('')
+        try {
+          const url = force ? `${API_QUOTA}?agent=antigravity&refresh=1` : `${API_QUOTA}?agent=antigravity`
+          const res = await request(url)
+          antigravityQuotaCache.data = res
+          antigravityQuotaCache.fetchedAt = Number(res?.fetchedAt || Date.now())
+          setQuota(res)
+        } catch (qErr) {
+          setErr(String(qErr?.message ?? qErr))
+        } finally {
+          setLoading(false)
+        }
+      }, [])
+
+      React.useEffect(() => {
+        const stale = !antigravityQuotaCache.data || (Date.now() - antigravityQuotaCache.fetchedAt) > 5 * 60_000
+        if (stale) {
+          void loadQuota(false)
+        }
+      }, [loadQuota])
+
+      const groups = Array.isArray(quota?.groups) ? quota.groups : []
+      const fetchedLabel = quota?.fetchedAt
+        ? new Date(quota.fetchedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        : ''
+
+      return h('div', { className: 'acpRightCard' },
+        h('div', { className: 'acpRightHead' },
+          h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
+            h('span', { className: 'acpSideIcon' }, h('img', { src: '/api/acp-hub.icon?id=antigravity', alt: '' })),
+            'Antigravity 额度'),
+          h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
+            fetchedLabel ? h('span', { className: 'acpCkMeta' }, fetchedLabel) : null,
+            h('button', {
+              type: 'button',
+              className: 'acpHubBtn acpHubBtnXs',
+              disabled: loading,
+              title: '调用官方 agy --print=/usage 刷新（不消耗 token）',
+              onClick: () => void loadQuota(true),
+            }, loading ? '刷新中…' : '刷新'))),
+        err
+          ? h('div', {
+            className: 'acpHubHint',
+            style: groups.length > 0 ? { color: '#d97706', marginBottom: '6px' } : undefined,
+          }, groups.length > 0
+            ? `刷新失败，继续展示上次数据：${err}`
+            : `无法获取额度：${err}`)
+          : null,
+        !err && quota?.stale && quota?.error
+          ? h('div', { className: 'acpCkMeta', style: { marginBottom: '6px', color: '#d97706' } },
+            `刷新失败，展示上次缓存（${String(quota.error).slice(0, 80)}）`)
+          : null,
+        loading && groups.length === 0
+          ? h('div', { className: 'acpHubHint' }, '正在通过官方 agy CLI 查询额度…')
+          : null,
+        groups.length > 0
+          ? groups.map((g) => h('div', { key: g.name, className: 'acpQuotaGroup' },
+            h('div', { className: 'acpQuotaGroupTitle', title: g.description || g.name }, formatQuotaGroupName(g.name)),
+            (Array.isArray(g.buckets) ? g.buckets : []).map((b) => {
+              const pct = Math.max(0, Math.min(100, Number(b.remainingPercent ?? 0)))
+              const fillCls = pct < 15 ? 'acpQuotaFillDanger' : (pct < 40 ? 'acpQuotaFillWarn' : 'acpQuotaFillOk')
+              const resetText = formatQuotaResetTime(b.resetTime)
+              return h('div', { key: b.id || b.window, className: 'acpQuotaRow', title: b.description || '' },
+                h('div', { className: 'acpQuotaRowTop' },
+                  h('span', null, formatQuotaWindowLabel(b)),
+                  h('span', { className: 'acpQuotaPct' }, `${pct}%`)),
+                h('div', { className: 'acpQuotaBar' },
+                  h('div', { className: `acpQuotaFill ${fillCls}`, style: { width: `${pct}%` } })),
+                resetText ? h('div', { className: 'acpQuotaMeta' }, resetText) : null)
+            })))
+          : (!loading && !err
+            ? h('div', { className: 'acpHubHint' }, '暂无额度数据，点击右上角「刷新」查询。')
+            : null))
+    }
+
+    function AcpRightConsoleTitle() {
+      return h('span', { className: 'acpRightTitleChip' },
+        h('span', { style: { display: 'inline-flex', width: '14px', height: '14px' } }, h(SidebarIcon)),
+        h('span', null, 'ACP 控制台'))
+    }
+
+    function AcpRightConsoleTab({ sessionId }) {
+      ensureStylesInjected()
+      const sid = typeof sessionId === 'string' ? sessionId : ''
+      const isAcp = sid.startsWith('session-acp-')
+      const live = useHubLiveSession(isAcp ? sid : '')
+      const allSessions = useHubLiveSessions()
+      const [restoring, setRestoring] = React.useState(false)
+      const [pendingRestore, setPendingRestore] = React.useState(null)
+      const [busyId, setBusyId] = React.useState('')
+      const [err, setErr] = React.useState('')
+      const [note, setNote] = React.useState('')
+
+      const openSession = (targetId, parentId = '', standalone = true) => {
+        try {
+          const workspace = runtimeCtx?.get?.('uiWorkspace')
+          if (!workspace?.openSession) return
+          if (parentId && !standalone) {
+            workspace.openSession({ parentSessionId: parentId, childSessionId: targetId, mode: 'one-shot' })
+          } else {
+            workspace.openSession(targetId)
+          }
+        } catch {}
+      }
+
+      const handleRestore = async (childId, treeSha, mode = '') => {
+        if (!childId || !treeSha || restoring) return
+        setRestoring(true)
+        setErr('')
+        setNote('')
+        try {
+          const res = await request(API_RESTORE_CHECKPOINT, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ childId, treeSha, ...(mode ? { mode } : {}) }),
+          })
+          setPendingRestore(null)
+          setNote(String(res?.note || '快照回滚成功'))
+        } catch (restoreErr) {
+          if (restoreErr?.body?.needsConfirm || restoreErr?.body?.needsFilesOnlyConfirm) {
+            setPendingRestore({
+              childId,
+              treeSha,
+              message: String(restoreErr?.message ?? '该快照早于当前轮次，请选择回滚方式。'),
+            })
+          } else {
+            setErr(String(restoreErr?.message ?? restoreErr))
+          }
+        } finally {
+          setRestoring(false)
+        }
+      }
+
+      const handleAction = async (childId, endpoint, payload, okMsg) => {
+        setBusyId(childId)
+        setErr('')
+        setNote('')
+        try {
+          await request(endpoint, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(payload),
+          })
+          if (okMsg) setNote(okMsg)
+        } catch (actErr) {
+          setErr(String(actErr?.message ?? actErr))
+        } finally {
+          setBusyId('')
+        }
+      }
+
+      if (isAcp) {
+        const statusMeta = SESSION_STATUS_META[live?.status || (live?.running ? 'working' : 'idle')] || SESSION_STATUS_META.idle
+        const preCheckpoints = (Array.isArray(live?.checkpoints) ? live.checkpoints : [])
+          .filter(c => c.stage === 'pre')
+          .sort((a, b) => b.turn - a.turn)
+        const diffsMap = live?.checkpointDiffs && typeof live.checkpointDiffs === 'object' ? live.checkpointDiffs : {}
+        const originId = live?.handoffFromSessionId || live?.parentSessionId || ''
+
+        return h('div', { className: 'acpRightPane' },
+          err ? h('div', { className: 'acpHubAlertErr', style: { marginBottom: 0 } }, err) : null,
+          note ? h('div', { className: 'acpHubNoteOk' }, note) : null,
+          h('div', { className: 'acpRightCard' },
+            h('div', { className: 'acpRightHead' },
+              h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
+                live?.agentId
+                  ? h('span', { className: 'acpSideIcon' }, h('img', { src: `/api/acp-hub.icon?id=${encodeURIComponent(live.agentId)}`, alt: '' }))
+                  : null,
+                live?.label || 'ACP 会话'),
+              h('span', { className: `acpStBadge ${statusMeta.cls}` },
+                h('span', { className: 'acpStDot' }), statusMeta.label)),
+            h('div', { className: 'acpHubHint' },
+              `模型：${live?.model ? formatModelDisplay(live.model) : '默认'}${live?.reasoning ? ` · 思考：${live.reasoning}` : ''}`),
+            h('div', { className: 'acpHubHint' },
+              `轮次：R${live?.round ?? 0} · 代次：G${live?.generation ?? 1} · ${live?.warm ? '热连接在线' : (live?.hibernated ? '已休眠' : '冷态')}`),
+            h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '8px' } },
+              live?.running
+                ? h('button', {
+                  type: 'button',
+                  className: 'acpHubBtn acpHubBtnSm acpHubBtnDanger',
+                  disabled: busyId === sid,
+                  onClick: () => void handleAction(sid, API_CANCEL, { childId: sid }, '已发送停止信号'),
+                }, '停止运行')
+                : null,
+              live?.warm && !live?.running
+                ? h('button', {
+                  type: 'button',
+                  className: 'acpHubBtn acpHubBtnSm',
+                  disabled: busyId === sid,
+                  onClick: () => void handleAction(sid, API_HIBERNATE, { childId: sid }, '已休眠 ACP 热连接进程'),
+                }, '立即休眠')
+                : null,
+              originId
+                ? h('button', {
+                  type: 'button',
+                  className: 'acpHubBtn acpHubBtnSm',
+                  onClick: () => openSession(originId),
+                }, '回到源 DSH 会话')
+                : null)),
+          (!live?.agentId || live.agentId === 'antigravity')
+            ? h(AntigravityQuotaCard)
+            : null,
+          live?.pendingPermission
+            ? h('div', { className: 'acpInPermBar', style: { maxWidth: 'none', marginBottom: 0 } },
+              h('div', { className: 'acpInPermHead' },
+                h('span', null, '⚠ 等待权限审批'),
+                h('span', { className: 'acpStBadge acpStBlocked' }, h('span', { className: 'acpStDot' }), '待审批')),
+              h('div', { className: 'acpInPermTool' }, `${live.pendingPermission.toolKind || 'tool'} · ${live.pendingPermission.toolTitle || '受保护操作'}`),
+              h('div', { className: 'acpInPermActions' },
+                h('button', {
+                  type: 'button',
+                  className: 'acpInPermBtn acpInPermBtnAllow',
+                  disabled: busyId === sid,
+                  onClick: () => void handleAction(sid, API_RESOLVE_PERMISSION, { childId: sid, decision: 'allow' }, '已允许'),
+                }, '允许'),
+                h('button', {
+                  type: 'button',
+                  className: 'acpInPermBtn acpInPermBtnReject',
+                  disabled: busyId === sid,
+                  onClick: () => void handleAction(sid, API_RESOLVE_PERMISSION, { childId: sid, decision: 'reject' }, '已拒绝'),
+                }, '拒绝')))
+            : null,
+          h('div', { className: 'acpRightCard' },
+            h('div', { className: 'acpRightHead' },
+              h('span', null, `工作区快照（${preCheckpoints.length} 轮）`),
+              h('span', { className: 'acpHubHint' }, '隐藏 Git Ref')),
+            pendingRestore
+              ? h('div', { className: 'acpCkConfirm', role: 'alert' },
+                h('div', null, pendingRestore.message),
+                h('div', { className: 'acpCkConfirmActions' },
+                  h('button', {
+                    type: 'button',
+                    className: 'acpInPermBtn acpInPermBtnAllow',
+                    disabled: restoring,
+                    onClick: () => void handleRestore(pendingRestore.childId, pendingRestore.treeSha, 'reset-session'),
+                  }, restoring ? '回滚中…' : '回滚并重建上下文（推荐）'),
+                  h('button', {
+                    type: 'button',
+                    className: 'acpInPermBtn',
+                    disabled: restoring,
+                    onClick: () => void handleRestore(pendingRestore.childId, pendingRestore.treeSha, 'files-only'),
+                  }, '仅回滚文件'),
+                  h('button', {
+                    type: 'button',
+                    className: 'acpInPendingCancel',
+                    onClick: () => setPendingRestore(null),
+                  }, '取消')))
+              : null,
+            preCheckpoints.length === 0
+              ? h('div', { className: 'acpHubHint' }, '暂无快照记录（非 Git 仓库或尚未完成首轮）。')
+              : preCheckpoints.map((ck) => {
+                const diff = diffsMap[String(ck.turn)] || (live?.lastCheckpointDiff?.turn === ck.turn ? live.lastCheckpointDiff : null)
+                return h('div', { key: `${ck.turn}:${ck.treeSha}`, className: 'acpRightRow', style: { flexDirection: 'column', alignItems: 'stretch', gap: '4px' } },
+                  h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' } },
+                    h('div', null,
+                      h('strong', null, `第 ${ck.turn} 轮`),
+                      (ck.snapshotMode === 'stash' || ck.includesUntracked === false)
+                        ? h('span', { className: 'acpCkMeta', style: { marginLeft: '6px' } }, '[仅跟踪文件]')
+                        : null,
+                      h('span', { className: 'acpCkMeta', style: { marginLeft: '6px' } },
+                        `${(ck.treeSha || '').slice(0, 8)} · ${diff?.stat || (diff?.changed ? '文件已变更' : '无文件变更')}`)),
+                    h('button', {
+                      type: 'button',
+                      className: 'acpInPermBtn',
+                      disabled: restoring || live?.running,
+                      onClick: () => void handleRestore(sid, ck.treeSha),
+                    }, '回滚到此轮前')),
+                  diff?.changed && Array.isArray(diff.files) && diff.files.length > 0
+                    ? h('div', { className: 'acpCkMeta' },
+                      diff.files.slice(0, 6).map(f => h('div', { key: `${f.status}:${f.path}` }, `${f.status}  ${f.path}`)))
+                    : null)
+              })))
+      }
+
+      // Main DSH session supervisor view: linked child/handoff sessions + all other recent ACP sessions
+      const linked = allSessions.filter(s => s.parentSessionId === sid || s.handoffFromSessionId === sid)
+      const others = allSessions.filter(s => s.parentSessionId !== sid && s.handoffFromSessionId !== sid).slice(0, 10)
+      const renderSessionRow = (sess) => {
+        const meta = SESSION_STATUS_META[sess.status || (sess.running ? 'working' : 'idle')] || SESSION_STATUS_META.idle
+        return h('div', { key: sess.childId, className: 'acpRightRow', style: { flexDirection: 'column', alignItems: 'stretch', gap: '5px' } },
+          h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' } },
+            h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px', minWidth: 0, flex: 1, fontWeight: 600 } },
+              h('span', { className: 'acpSideIcon' }, h('img', { src: `/api/acp-hub.icon?id=${encodeURIComponent(sess.agentId || 'antigravity')}`, alt: '' })),
+              h('span', { style: { whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, sess.title || sess.label)),
+            h('span', { className: `acpStBadge ${meta.cls}` }, h('span', { className: 'acpStDot' }), meta.label)),
+          h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', flexWrap: 'wrap' } },
+            h('span', { className: 'acpCkMeta' },
+              `${sess.model ? formatModelDisplay(sess.model) : '默认'} · R${sess.round || sess.turn || 0}${sess.warm ? ' · 热连接' : ''}`),
+            h('div', { style: { display: 'inline-flex', gap: '4px' } },
+              h('button', {
+                type: 'button',
+                className: 'acpHubBtn acpHubBtnXs',
+                onClick: () => openSession(sess.childId, sess.parentSessionId, sess.standalone),
+              }, '打开'),
+              sess.running
+                ? h('button', {
+                  type: 'button',
+                  className: 'acpHubBtn acpHubBtnXs acpHubBtnDanger',
+                  disabled: busyId === sess.childId,
+                  onClick: () => void handleAction(sess.childId, API_CANCEL, { childId: sess.childId }, '已停止'),
+                }, '停止')
+                : (sess.warm
+                  ? h('button', {
+                    type: 'button',
+                    className: 'acpHubBtn acpHubBtnXs',
+                    disabled: busyId === sess.childId,
+                    onClick: () => void handleAction(sess.childId, API_HIBERNATE, { childId: sess.childId }, '已休眠'),
+                  }, '休眠')
+                  : null))),
+          sess.pendingPermission
+            ? h('div', { className: 'acpAgentPermStrip', style: { marginTop: 0 } },
+              h('span', { style: { minWidth: 0, flex: 1 } }, `⚠ ${sess.pendingPermission.toolTitle || '待审批操作'}`),
+              h('div', { style: { display: 'inline-flex', gap: '4px' } },
+                h('button', {
+                  type: 'button',
+                  className: 'acpInPermBtn acpInPermBtnAllow',
+                  disabled: busyId === sess.childId,
+                  onClick: () => void handleAction(sess.childId, API_RESOLVE_PERMISSION, { childId: sess.childId, decision: 'allow' }, '已允许'),
+                }, '允许'),
+                h('button', {
+                  type: 'button',
+                  className: 'acpInPermBtn acpInPermBtnReject',
+                  disabled: busyId === sess.childId,
+                  onClick: () => void handleAction(sess.childId, API_RESOLVE_PERMISSION, { childId: sess.childId, decision: 'reject' }, '已拒绝'),
+                }, '拒绝')))
+            : null)
+      }
+
+      return h('div', { className: 'acpRightPane' },
+        err ? h('div', { className: 'acpHubAlertErr', style: { marginBottom: 0 } }, err) : null,
+        note ? h('div', { className: 'acpHubNoteOk' }, note) : null,
+        h('div', { className: 'acpRightCard' },
+          h('div', { className: 'acpRightHead' },
+            h('span', null, `当前会话派出的 ACP 任务（${linked.length}）`),
+            h('button', {
+              type: 'button',
+              className: 'acpHubBtn acpHubBtnXs',
+              onClick: () => void handleAction('all', API_HIBERNATE, { childId: 'all' }, '已休眠全部空闲 ACP 进程'),
+            }, '全部休眠')),
+          linked.length === 0
+            ? h('div', { className: 'acpHubHint' }, '当前主会话尚未委派或移交 ACP 任务。可点击顶栏「移交 ACP」或输入 /acp-handoff。')
+            : linked.map(renderSessionRow)),
+        h(AntigravityQuotaCard),
+        others.length > 0
+          ? h('div', { className: 'acpRightCard' },
+            h('div', { className: 'acpRightHead' }, h('span', null, `其他最近 ACP 会话（${others.length}）`)),
+            others.map(renderSessionRow))
+          : null)
+    }
+
+    function AcpTurnCheckpointTail({ sessionId, turn, openFile }) {
+      const sid = typeof sessionId === 'string' ? sessionId : ''
+      const isAcp = sid.startsWith('session-acp-')
+      const turnNo = typeof turn === 'number' ? turn : Number(turn?.turn ?? 0)
+      const live = useHubLiveSession(isAcp ? sid : '')
+      const [restoring, setRestoring] = React.useState(false)
+      const [pendingRestore, setPendingRestore] = React.useState(null)
+      const [err, setErr] = React.useState('')
+
+      if (!isAcp || !live || !Number.isFinite(turnNo) || turnNo <= 0) return null
+      const diffsMap = live.checkpointDiffs && typeof live.checkpointDiffs === 'object' ? live.checkpointDiffs : {}
+      const diff = diffsMap[String(turnNo)] || (live.lastCheckpointDiff?.turn === turnNo ? live.lastCheckpointDiff : null)
+      if (!diff || !diff.changed) return null
+      const preCk = (Array.isArray(live.checkpoints) ? live.checkpoints : [])
+        .find(c => c.stage === 'pre' && Number(c.turn) === turnNo) || null
+
+      const triggerRestore = async (mode = '') => {
+        if (!preCk?.treeSha || restoring) return
+        setRestoring(true)
+        setErr('')
+        try {
+          await request(API_RESTORE_CHECKPOINT, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ childId: sid, treeSha: preCk.treeSha, ...(mode ? { mode } : {}) }),
+          })
+          setPendingRestore(null)
+        } catch (restoreErr) {
+          if (restoreErr?.body?.needsConfirm || restoreErr?.body?.needsFilesOnlyConfirm) {
+            setPendingRestore(String(restoreErr?.message ?? '该快照早于当前轮次，请选择回滚方式。'))
+          } else {
+            setErr(String(restoreErr?.message ?? restoreErr))
+          }
+        } finally {
+          setRestoring(false)
+        }
+      }
+
+      return h('div', { className: 'acpTurnTail' },
+        h('div', { className: 'acpTurnTailHead' },
+          h('span', null, `第 ${turnNo} 轮工作区快照：${diff.stat || '文件已变更'}`),
+          preCk?.treeSha
+            ? h('button', {
+              type: 'button',
+              className: 'acpHubBtn acpHubBtnXs',
+              disabled: restoring || Boolean(live.running),
+              onClick: () => void triggerRestore(),
+            }, restoring ? '回滚中…' : '回滚到此轮前')
+            : null),
+        err ? h('div', { style: { color: 'var(--dsw-alias-state-error-primary, #ef4444)', marginTop: '4px' } }, err) : null,
+        pendingRestore
+          ? h('div', { className: 'acpCkConfirm', style: { marginTop: '6px', marginBottom: 0 } },
+            h('div', null, pendingRestore),
+            h('div', { className: 'acpCkConfirmActions' },
+              h('button', {
+                type: 'button',
+                className: 'acpInPermBtn acpInPermBtnAllow',
+                disabled: restoring,
+                onClick: () => void triggerRestore('reset-session'),
+              }, '回滚并重建上下文（推荐）'),
+              h('button', {
+                type: 'button',
+                className: 'acpInPermBtn',
+                disabled: restoring,
+                onClick: () => void triggerRestore('files-only'),
+              }, '仅回滚文件'),
+              h('button', {
+                type: 'button',
+                className: 'acpInPendingCancel',
+                onClick: () => setPendingRestore(null),
+              }, '取消')))
+          : null,
+        Array.isArray(diff.files) && diff.files.length > 0
+          ? h('div', { className: 'acpTurnTailFiles' },
+            diff.files.slice(0, 10).map(f => h('button', {
+              key: `${f.status}:${f.path}`,
+              type: 'button',
+              className: 'acpTurnFileBtn',
+              title: `${f.status} ${f.path}`,
+              onClick: () => {
+                try { if (typeof openFile === 'function') openFile(f.path) } catch {}
+              },
+            }, `${f.status} ${f.path}`)))
+          : null)
+    }
+
     function apply(ctx) {
       runtimeCtx = ctx
       ensureStylesInjected()
+      ctx.effect(() => () => { removeInjectedStyles() }, 'acp-hub: styles')
+
+      hubLiveStore.start()
+      ctx.effect(() => () => { hubLiveStore.stop() }, 'acp-hub: sse live store')
+
       const bus = createResetBus()
 
       if (ctx.locale?.register) {
@@ -3666,7 +5816,28 @@ window.__ModuleLoader__.load({
       }
 
       if (ctx.on) {
-        ctx.effect(() => ctx.on('connection/reset', () => bus.emit()), 'acp-hub: reset')
+        ctx.effect(() => ctx.on('connection/reset', () => {
+          bus.emit()
+          hubLiveStore.reconnect()
+        }), 'acp-hub: reset')
+
+        // Hook into native DSH sidebar archive flow: auto-hibernate any warm ACP process
+        // immediately when the user archives an ACP session.
+        ctx.effect(() => ctx.on('workspace/archive-notice', async (sessionId, next) => {
+          const fallback = await next()
+          if (typeof sessionId !== 'string' || !sessionId.startsWith('session-acp-')) return fallback
+          try {
+            const res = await request(API_HIBERNATE, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ childId: sessionId }),
+            })
+            if (res?.hibernated) {
+              return { text: '已归档会话并自动休眠 ACP 热连接进程', tone: 'success' }
+            }
+          } catch {}
+          return fallback
+        }), 'acp-hub: archive-hibernate')
       }
 
       ctx.slots.inject('main', () => ctx.slots.register({
@@ -3682,12 +5853,80 @@ window.__ModuleLoader__.load({
         label: () => 'ACP Hub',
       }, SidebarIcon))
 
+      // Native DSH sidebar row integration: engine icon on left + live status/warm pill on right
+      ctx.slots.inject('sidebar.session.row.leading', () => ctx.slots.register({
+        name: 'sidebar.session.row.leading',
+        id: 'acp-hub.row-leading',
+        order: 5,
+      }, SidebarSessionLeading))
+
+      ctx.slots.inject('sidebar.session.row.trailing', () => ctx.slots.register({
+        name: 'sidebar.session.row.trailing',
+        id: 'acp-hub.row-trailing',
+        order: 5,
+      }, SidebarSessionTrailing))
+
+      // Native DSH conversation header utility: 1-click "移交 ACP" on main sessions & quick console/hibernate on ACP sessions
+      ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
+        name: 'conversation.session.header.utilities',
+        id: 'acp-hub.header-utility',
+        order: -6,
+        inject: sessionId => ({ sessionId }),
+      }, ConversationHeaderUtility))
+
+      // Phase 3: Per-turn workspace checkpoint diff card in DSH Chat timeline
+      ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
+        name: 'conversation.chat.turnTail',
+        id: 'acp-hub.turn-checkpoint',
+        inject: sessionId => ({ sessionId }),
+      }, AcpTurnCheckpointTail))
+
+      // Phase 3: Native Right Sidebar ACP Console tab (defensive optional registration)
+      const registerRightTab = (tabsSvc) => {
+        if (!tabsSvc || typeof tabsSvc.register !== 'function') return () => {}
+        try {
+          return tabsSvc.register({
+            id: ACP_RIGHT_TAB_ID,
+            kind: ACP_RIGHT_TAB_KIND,
+            title: () => 'ACP 控制台',
+            guide: [{
+              id: 'acp-hub-console',
+              order: 25,
+              title: () => 'ACP 控制台',
+              description: () => '查看 ACP 引擎实时状态、隐藏 Git 快照回滚，并在主会话中集中审批与管控所有 ACP 子任务。',
+              icon: SidebarIcon,
+            }],
+          })
+        } catch {
+          return () => {}
+        }
+      }
+      const rightTabsSvc = ctx.get?.('sidebarRightTabs')
+      if (rightTabsSvc) {
+        ctx.effect(() => registerRightTab(rightTabsSvc), 'acp-hub: right sidebar tab type')
+      } else if (typeof ctx.inject === 'function') {
+        try {
+          ctx.inject(['sidebarRightTabs'], (rightCtx) => {
+            rightCtx.effect(() => registerRightTab(rightCtx.sidebarRightTabs), 'acp-hub: right sidebar tab type')
+          })
+        } catch {}
+      }
+      ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
+        name: 'sidebar.right.pane.tab',
+        key: ACP_RIGHT_TAB_ID,
+        inject: sessionId => ({ sessionId }),
+      }, AcpRightConsoleTab))
+      ctx.slots.inject('sidebar.right.pane.tab.title', () => ctx.slots.register({
+        name: 'sidebar.right.pane.tab.title',
+        key: ACP_RIGHT_TAB_ID,
+      }, AcpRightConsoleTitle))
+
       // Intercept composer inside `session-acp-*` views (priority -20 beats native -15 and ui-subagent's -10)
       ctx.slots.inject('conversation.composer', () => ctx.slots.register({
         name: 'conversation.composer',
         priority: -20,
         select: selectAcpSubagentComposer,
-      }, AcpSubagentComposer))
+      }, AcpSubagentComposerBoundary))
 
       // Enhance native DSH read-only subagents with bottom stats dock (priority -15 beats ui-subagent's -10)
       ctx.slots.inject('conversation.composer', () => ctx.slots.register({
@@ -3735,11 +5974,24 @@ window.__ModuleLoader__.load({
         NativeSubagentReadOnlyWithDock,
         SubagentStatsDock,
         NativeInspectorTab,
+        SidebarSessionLeading,
+        SidebarSessionTrailing,
+        ConversationHeaderUtility,
+        AcpRightConsoleTab,
+        AcpRightConsoleTitle,
+        AntigravityQuotaCard,
+        formatQuotaResetTime,
+        antigravityQuotaCache,
+        AcpTurnCheckpointTail,
         selectAcpSubagentComposer,
         selectNativeReadOnlySubagent,
         ensureStylesInjected,
+        removeInjectedStyles,
         sessionInfoCache,
         seedSessionInfoCache,
+        hubLiveStore,
+        draftTextBySession,
+        queuedPromptBySession,
       },
     }
   },

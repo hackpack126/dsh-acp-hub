@@ -1,6 +1,7 @@
 {
   "meta": {
     "title": "ACP Hub",
-    "description": "Delegate tasks asynchronously to external ACP agents with live native child-session streaming, multi-turn resume, and read-only MCP & Skills introspection."
+    "description": "Connect Google Antigravity, DSH-ACP, and external ACP agents in DeepSeek Harness with live child-session streaming, in-session model hot-switching, and cross-engine ContextBridge handoff.",
+    "detail": "docs/DETAIL.md"
   }
 }

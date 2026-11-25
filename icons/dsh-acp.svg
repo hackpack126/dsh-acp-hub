@@ -1,0 +1,12 @@
+<svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="dshAcpGrad" x1="4" y1="4" x2="32" y2="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+  </defs>
+  <rect x="3" y="3" width="30" height="30" rx="8" fill="url(#dshAcpGrad)"/>
+  <path d="M10.5 13.5C10.5 11.8431 11.8431 10.5 13.5 10.5H17.5C21.0899 10.5 24 13.4101 24 17V19C24 22.5899 21.0899 25.5 17.5 25.5H13.5C11.8431 25.5 10.5 24.1569 10.5 22.5V13.5Z" stroke="#FFFFFF" stroke-width="2.2" stroke-linejoin="round"/>
+  <circle cx="16.5" cy="18" r="2.2" fill="#FFFFFF"/>
+  <path d="M24 18H27.5" stroke="#BFDBFE" stroke-width="2.2" stroke-linecap="round"/>
+</svg>

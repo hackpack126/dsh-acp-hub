@@ -1,5 +1,7 @@
 node_modules/
+.pnpm-store/
 ARCHITECTURE_AND_PLAN.md
 .DS_Store
+Thumbs.db
 *.tgz
 *.log

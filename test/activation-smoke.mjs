@@ -1,0 +1,181 @@
+/**
+ * Activation Smoke Test for dsh-acp-hub.
+ *
+ * The contract test only imports pure functions, so it cannot catch a bundle that
+ * imports fine but throws while `apply()` runs — which is exactly how a bad tool
+ * JSON schema (e.g. `type: ['boolean', 'number']`) silently disabled the whole
+ * plugin: tests were green, nothing was mounted.
+ *
+ * This test therefore:
+ *   1. statically rejects unsupported JSON-schema constructs in tool declarations,
+ *   2. actually runs `apply()` against a permissive mock context and asserts every
+ *      tool / command / HTTP route registers.
+ */
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+const rootDir = dirname(dirname(fileURLToPath(import.meta.url)))
+const indexPath = join(rootDir, 'index.js')
+const source = readFileSync(indexPath, 'utf8')
+
+/* ------------------------------------------------------------------ */
+/* 1. Static schema validation                                         */
+/* ------------------------------------------------------------------ */
+
+// Strip comments so documentation examples never trip the scan.
+const code = source
+  .replace(/\/\*[\s\S]*?\*\//g, '')
+  .replace(/(^|[^:])\/\/.*$/gm, '$1')
+
+const typeArrays = [...code.matchAll(/type:\s*\[[^\]]*\]/g)].map(m => m[0])
+assert.deepEqual(
+  typeArrays,
+  [],
+  `DSH rejects JSON-schema type arrays (activate fails with JsonSchemaError). Found: ${typeArrays.join(' | ')}`,
+)
+
+// Every tool output schema must be an object schema with single-type properties.
+const toolRegistrations = [...code.matchAll(/name:\s*'(acp_[a-z_]+|delegate_acp|list_acp_agents|handoff_to_acp)'/g)]
+assert.ok(toolRegistrations.length >= 7, `expected >=7 registered tools, found ${toolRegistrations.length}`)
+
+/* ------------------------------------------------------------------ */
+/* 2. Live apply() against a permissive mock context                   */
+/* ------------------------------------------------------------------ */
+
+const registered = { tools: [], commands: [], routes: [], effects: [] }
+
+const stubDisposer = () => {}
+
+const ctx = {
+  logger: { info() {}, warn() {}, error() {}, debug() {} },
+  effect(fn, _label) {
+    registered.effects.push(_label || 'effect')
+    const dispose = typeof fn === 'function' ? fn() : undefined
+    return typeof dispose === 'function' ? dispose : stubDisposer
+  },
+  inject(_deps, fn) {
+    if (typeof fn === 'function') fn(ctx)
+    return stubDisposer
+  },
+  get() { return undefined },
+  on() { return stubDisposer },
+  emit() {},
+  tools: {
+    register(def) {
+      registered.tools.push(def)
+      return stubDisposer
+    },
+    get() { return undefined },
+  },
+  commands: {
+    register(def) {
+      registered.commands.push(def)
+      return stubDisposer
+    },
+  },
+  connection: {
+    fetch: {
+      register(route) {
+        registered.routes.push(route)
+        return stubDisposer
+      },
+    },
+  },
+  sessions: {
+    get() { return undefined },
+    prepare() { throw new Error('sessions.prepare must not run during activation') },
+    enter() {},
+    announce() {},
+    flush: async () => {},
+  },
+  slots: {
+    inject() { return stubDisposer },
+    register() { return stubDisposer },
+  },
+  subprocess: {
+    spawn() { throw new Error('subprocess.spawn must not run during activation') },
+  },
+  // Optional service the plugin injects; provide a realistic surface so the
+  // `ctx.inject(['systemPrompt'], ...)` branch is exercised rather than skipped.
+  systemPrompt: {
+    section(def) {
+      registered.effects.push(`systemPrompt.section:${def?.name || ''}`)
+      return stubDisposer
+    },
+    getSectionOrder() { return 50 },
+  },
+  settings: {
+    section() { return stubDisposer },
+    register() { return stubDisposer },
+  },
+}
+
+const mod = await import(pathToFileURL(indexPath).href)
+assert.equal(typeof mod.apply, 'function', 'index.js must export apply()')
+
+let applyError = null
+try {
+  const dispose = mod.apply(ctx, {})
+  if (typeof dispose === 'function') dispose()
+} catch (error) {
+  applyError = error
+}
+assert.equal(
+  applyError,
+  null,
+  `apply() must not throw (that disables the whole bundle): ${String(applyError?.message ?? applyError)}`,
+)
+
+/* ------------------------------------------------------------------ */
+/* 3. Registration assertions                                          */
+/* ------------------------------------------------------------------ */
+
+const toolNames = registered.tools.map(t => t.name)
+for (const required of ['delegate_acp', 'list_acp_agents', 'handoff_to_acp', 'acp_set_model', 'acp_hibernate', 'acp_checkpoints', 'acp_delete_session']) {
+  assert.ok(toolNames.includes(required), `tool "${required}" must register (got: ${toolNames.join(', ')})`)
+}
+
+for (const tool of registered.tools) {
+  assert.equal(tool.parameters?.type, 'object', `tool "${tool.name}" parameters must be an object schema`)
+  assert.equal(typeof tool.execute, 'function', `tool "${tool.name}" must expose execute()`)
+}
+
+assert.ok(registered.commands.length >= 1, 'at least one slash command must register')
+assert.ok(registered.routes.length >= 15, `expected >=15 HTTP routes, got ${registered.routes.length}`)
+for (const route of registered.routes) {
+  assert.ok(typeof route.path === 'string' && route.path.startsWith('/api/acp-hub'), `bad route path: ${route.path}`)
+  assert.equal(typeof route.fetch, 'function', `route ${route.path} must expose fetch()`)
+}
+
+/* ------------------------------------------------------------------ */
+/* 4. Checkpoint capability must never fail silently                   */
+/* ------------------------------------------------------------------ */
+
+// The host process does not always inherit the workspace-local mingit PATH entry, which
+// once made every checkpoint capture return null with no visible symptom. The resolver
+// must therefore work from the workspace cwd alone.
+const workspaceDir = process.cwd()
+const gitBinary = mod.resolveGitBinary(workspaceDir)
+const gitOnPath = (() => {
+  try {
+    return mod.resolveGitBinary('') !== ''
+  } catch {
+    return false
+  }
+})()
+assert.equal(
+  typeof gitBinary,
+  'string',
+  'resolveGitBinary must always return a string (empty string when unavailable)',
+)
+assert.ok(
+  gitBinary !== '' || !gitOnPath,
+  `resolveGitBinary(cwd) must not regress to "" when git is otherwise reachable; cwd=${workspaceDir}`,
+)
+
+console.log(
+  `ACTIVATION_SMOKE_OK: tools=${registered.tools.length}, commands=${registered.commands.length}, `
+  + `routes=${registered.routes.length}, schemaTypeArrays=${typeArrays.length}`,
+)

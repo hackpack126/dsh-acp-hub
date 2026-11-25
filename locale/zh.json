@@ -1,6 +1,7 @@
 {
   "meta": {
-    "title": "ACP Hub（委派中枢）",
-    "description": "将任务异步委派给任意外部 ACP 智能体（ZCode、MiniMax、CodeBuddy、OpenCode、Codex 等），实时流式镜像至 DSH 原生子会话，并透视其原生 MCP 与 Skills。"
+    "title": "ACP Hub（委派与多引擎中枢）",
+    "description": "在 DeepSeek Harness 内接入 Google Antigravity、DSH-ACP 及外部 ACP 智能体，支持独立会话、同引擎热切模型/思考档位、跨引擎 ContextBridge 移交与原生侧栏/右侧控制台深度融合。",
+    "detail": "docs/DETAIL.zh.md"
   }
 }
