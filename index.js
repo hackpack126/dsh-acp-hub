@@ -14,7 +14,7 @@
  *   desktop launcher, and 4-layer DSH upgrade hardening (`safeAppendEvent`, `DockErrorBoundary`,
  *   relaxed `engines.dsh`, and `runHostContractSmokeTest`).
  */
-import { execFile, execFileSync } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { validateHeaderName, validateHeaderValue } from 'node:http'
 import { createConnection } from 'node:net'
@@ -35,7 +35,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
+import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { Readable, Writable } from 'node:stream'
 import { client as createAcpClientApp, methods, ndJsonStream, PROTOCOL_VERSION } from '@agentclientprotocol/sdk'
 import { buildContextBridge, clipText, extractTextFromContent, formatContextBridgePrefix } from './lib/context-bridge.js'
@@ -110,9 +110,25 @@ function legacyMirrorSessionsPath() {
 
 function atomicWriteJson(filePath, data) {
   mkdirSync(dirname(filePath), { recursive: true })
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`
-  writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 })
-  renameSync(tmp, filePath)
+  const tmp = `${filePath}.${process.pid}.${randomUUID()}.tmp`
+  try {
+    writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 })
+    let lastErr = null
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        renameSync(tmp, filePath)
+        lastErr = null
+        break
+      } catch (err) {
+        lastErr = err
+        if (process.platform !== 'win32' || !/EPERM|EBUSY|EACCES/i.test(String(err?.code || ''))) break
+      }
+    }
+    if (lastErr) throw lastErr
+  } catch (err) {
+    try { if (existsSync(tmp)) unlinkSync(tmp) } catch {}
+    throw err
+  }
 }
 
 function readJsonSafe(filePath, fallback) {
@@ -133,7 +149,8 @@ function jsonResponse(status, body) {
 
 async function readJsonBody(request) {
   try {
-    return JSON.parse(await request.text())
+    const parsed = JSON.parse(await request.text())
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
   } catch {
     return {}
   }
@@ -191,13 +208,16 @@ function buildRichEnv(extraEnv = {}) {
   }
 }
 
+const WIN_EXEC_EXT_RE = /\.(?:exe|cmd|bat|com)$/i
+
 function isExecutableFile(filePath) {
   try {
     const st = statSync(filePath)
-    if (!st.isFile()) return false
-    if (process.platform !== 'win32') {
-      accessSync(filePath, fsConstants.X_OK)
+    if (!st.isFile() || st.size === 0) return false
+    if (process.platform === 'win32') {
+      return WIN_EXEC_EXT_RE.test(filePath)
     }
+    accessSync(filePath, fsConstants.X_OK)
     return true
   } catch {
     return false
@@ -249,22 +269,28 @@ export function resolveAntigravityExecutable(homeOverride = null) {
 }
 
 export function resolveDshAcpLaunch() {
+  const winDefaultDirs = process.platform === 'win32'
+    ? [
+      process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'Programs', 'DeepSeek Harness') : '',
+      process.env.ProgramFiles ? join(process.env.ProgramFiles, 'DeepSeek Harness') : '',
+    ].filter(Boolean)
+    : []
   const resourcesInstallDir = typeof process.resourcesPath === 'string' && process.resourcesPath
     ? join(process.resourcesPath, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh')
     : ''
-  const installDir = process.env.DSH_INSTALL_DIR
-    || (resourcesInstallDir && existsSync(join(resourcesInstallDir, 'lib', 'bin.js')) ? resourcesInstallDir : '')
-    || (process.platform === 'win32'
-      ? 'C:\\Deepseek\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh'
-      : '')
+  const candidateInstallDirs = [
+    process.env.DSH_INSTALL_DIR || '',
+    resourcesInstallDir,
+    ...winDefaultDirs.map(d => join(d, 'resources', 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh')),
+  ].filter(Boolean)
+  const installDir = candidateInstallDirs.find(dir => existsSync(join(dir, 'lib', 'bin.js'))) || ''
   const dshBin = installDir ? join(installDir, 'lib', 'bin.js') : ''
-  const candidateExe = (process.env.DSH_NODE_EXECUTABLE && isExecutableFile(process.env.DSH_NODE_EXECUTABLE))
-    ? process.env.DSH_NODE_EXECUTABLE
-    : ((typeof process.execPath === 'string' && /deepseek harness/i.test(process.execPath) && isExecutableFile(process.execPath))
-      ? process.execPath
-      : (process.platform === 'win32' && isExecutableFile('C:\\Deepseek\\DeepSeek Harness.exe')
-        ? 'C:\\Deepseek\\DeepSeek Harness.exe'
-        : ''))
+  const candidateExes = [
+    process.env.DSH_NODE_EXECUTABLE || '',
+    (typeof process.execPath === 'string' && /deepseek harness/i.test(process.execPath)) ? process.execPath : '',
+    ...winDefaultDirs.map(d => join(d, 'DeepSeek Harness.exe')),
+  ].filter(Boolean)
+  const candidateExe = candidateExes.find(exe => isExecutableFile(exe)) || ''
   if (candidateExe && dshBin) {
     return {
       command: candidateExe,
@@ -279,7 +305,7 @@ export function resolveDshAcpLaunch() {
   }
 }
 
-function resolveExecutable(command) {
+export function resolveExecutable(command) {
   const expanded = expandHome(command)
   if (!expanded) return null
   if (expanded === 'agy-auto') {
@@ -287,12 +313,12 @@ function resolveExecutable(command) {
   }
   const hasSep = expanded.includes('/') || expanded.includes('\\') || isAbsolute(expanded)
   if (hasSep) {
-    if (isExecutableFile(expanded)) return expanded
-    if (process.platform === 'win32' && !/\.(?:exe|cmd|bat|com)$/i.test(expanded)) {
-      for (const ext of ['.exe', '.cmd', '.bat', '.com']) {
+    if (process.platform === 'win32' && !WIN_EXEC_EXT_RE.test(expanded)) {
+      for (const ext of ['.exe', '.com', '.cmd', '.bat']) {
         if (isExecutableFile(expanded + ext)) return expanded + ext
       }
     }
+    if (isExecutableFile(expanded)) return expanded
     // Dynamic recovery when a previously saved T3 Antigravity version hash was rotated
     if (/[\\/]\.t3[\\/]tools[\\/]antigravity-acp[\\/]/i.test(expanded)) {
       const refreshed = resolveAntigravityExecutable()
@@ -300,8 +326,8 @@ function resolveExecutable(command) {
     }
     return null
   }
-  const winExts = process.platform === 'win32' && !/\.(?:exe|cmd|bat|com)$/i.test(expanded)
-    ? ['', '.exe', '.cmd', '.bat', '.com']
+  const winExts = process.platform === 'win32'
+    ? (WIN_EXEC_EXT_RE.test(expanded) ? [''] : ['.exe', '.com', '.cmd', '.bat'])
     : ['']
   for (const dir of candidateBinDirs()) {
     for (const ext of winExts) {
@@ -314,6 +340,36 @@ function resolveExecutable(command) {
     if (managed) return managed
   }
   return null
+}
+
+/**
+ * Node 22+ on Windows rejects direct spawn/execFile of `.cmd`/`.bat` shims (CVE-2024-27980).
+ * For standard npm-generated `.cmd` shims, unwrap directly to `[node.exe, target.js, ...args]`;
+ * for other batch files, wrap with `cmd.exe /d /s /c`.
+ */
+export function buildSpawnArgv(resolvedCommand, args = []) {
+  const argList = Array.isArray(args) ? args : []
+  if (process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(String(resolvedCommand || ''))) {
+    try {
+      const shimDir = dirname(resolvedCommand)
+      const content = readFileSync(resolvedCommand, 'utf8').slice(0, 4096)
+      const relMatch = /"%?(?:dp0|~dp0)%?[\\/]([^"\r\n]+?\.(?:m?js|cjs))"/i.exec(content)
+      if (relMatch && relMatch[1]) {
+        const scriptPath = resolve(shimDir, relMatch[1].replace(/\\/g, sep))
+        if (existsSync(scriptPath)) {
+          const localNode = join(shimDir, 'node.exe')
+          const nodeExe = isExecutableFile(localNode)
+            ? localNode
+            : (resolveExecutable('node') || (/node\.exe$/i.test(process.execPath) ? process.execPath : ''))
+          if (nodeExe) {
+            return [nodeExe, scriptPath, ...argList]
+          }
+        }
+      }
+    } catch {}
+    return [process.env.ComSpec || 'cmd.exe', '/d', '/s', '/c', resolvedCommand, ...argList]
+  }
+  return [resolvedCommand, ...argList]
 }
 
 export function parseCommandLine(raw) {
@@ -543,9 +599,19 @@ function inferClientFamily(agentId, spec) {
   return 'generic'
 }
 
+function escapeXmlChar(ch) {
+  if (ch === '&') return '&amp;'
+  if (ch === '<') return '&lt;'
+  if (ch === '>') return '&gt;'
+  if (ch === '"') return '&quot;'
+  if (ch === "'") return '&#39;'
+  return ch
+}
+
 function monogramSvg(label) {
   const clean = String(label || 'A').trim()
-  const glyph = (clean[0] || 'A').toUpperCase()
+  const firstChar = Array.from(clean)[0] || 'A'
+  const glyph = escapeXmlChar(firstChar.toUpperCase())
   const palette = ['#2563EB', '#0891B2', '#7C3AED', '#059669', '#D97706', '#DB2777']
   let hash = 0
   for (let i = 0; i < clean.length; i += 1) hash = (hash * 31 + clean.charCodeAt(i)) >>> 0
@@ -1503,26 +1569,35 @@ export async function inspectExternalAgent(agentId, spec, ctx = null) {
   }
 }
 
-function runMacOpen(args) {
+function spawnDetachedWindows(exe, args) {
   return new Promise((resolvePromise, rejectPromise) => {
-    if (process.platform === 'win32') {
-      const list = Array.isArray(args) ? args : []
-      if (list[0] === '-R' && list[1]) {
-        execFile('explorer.exe', [`/select,${list[1]}`], { timeout: 5000 }, () => resolvePromise())
-        return
-      }
-      if (list[0] === '-t' && list[1]) {
-        execFile('notepad.exe', [list[1]], { timeout: 5000 }, (err) => (err ? rejectPromise(err) : resolvePromise()))
-        return
-      }
-      const target = list[list.length - 1]
-      if (!target) {
-        rejectPromise(new Error('missing target path'))
-        return
-      }
-      execFile('explorer.exe', [target], { timeout: 5000 }, () => resolvePromise())
-      return
+    try {
+      const child = spawn(exe, args, { detached: true, stdio: 'ignore', windowsHide: false })
+      child.once('error', rejectPromise)
+      child.once('spawn', () => {
+        child.unref()
+        resolvePromise()
+      })
+    } catch (err) {
+      rejectPromise(err)
     }
+  })
+}
+
+function runMacOpen(args) {
+  if (process.platform === 'win32') {
+    const list = Array.isArray(args) ? args : []
+    if (list[0] === '-R' && list[1]) {
+      return spawnDetachedWindows('explorer.exe', [`/select,${list[1]}`])
+    }
+    if (list[0] === '-t' && list[1]) {
+      return spawnDetachedWindows('notepad.exe', [list[1]])
+    }
+    const target = list[list.length - 1]
+    if (!target) return Promise.reject(new Error('missing target path'))
+    return spawnDetachedWindows('explorer.exe', [target])
+  }
+  return new Promise((resolvePromise, rejectPromise) => {
     execFile('/usr/bin/open', args, { timeout: 5000 }, (err) => {
       if (err) rejectPromise(err)
       else resolvePromise()
@@ -2358,6 +2433,10 @@ export function splitDisjointInputTokens(rawInput, cacheRead, cacheWrite, output
     if (diffDisjoint < diffInclusive) {
       return rawInput
     }
+  } else if (rawInput < cacheSum) {
+    // Provider omitted totalTokens and reported inputTokens smaller than cacheSum:
+    // rawInput cannot include cacheSum, so it is already disjoint uncached input.
+    return rawInput
   }
   return Math.max(0, rawInput - cacheSum)
 }
@@ -3351,7 +3430,20 @@ export function createAcpToolCoordinator({
       if (!stream.stepSettled && (readyBuffer.size > 0 || unready.size > 0)) {
         flushReadyBuffer({ forceUnready: true })
       }
+      let guard = 0
+      const maxPasses = 64
       while (advertised.size > 0 || deferred.size > 0 || readyBuffer.size > 0 || unready.size > 0) {
+        guard += 1
+        if (guard > maxPasses) {
+          advertised.clear()
+          deferred.clear()
+          deferredTerminal.clear()
+          readyBuffer.clear()
+          readyTerminal.clear()
+          unready.clear()
+          break
+        }
+        const beforeCount = advertised.size + deferred.size + readyBuffer.size + unready.size
         for (const [cid, entry] of advertised) {
           session.append('tool/result', {
             turn: stream.turn,
@@ -3369,9 +3461,12 @@ export function createAcpToolCoordinator({
           completedIds.add(cid)
           advertised.delete(cid)
         }
-        if (deferred.size > 0 || unready.size > 0) {
+        if (deferred.size > 0 || unready.size > 0 || readyBuffer.size > 0) {
           if (stream.stepSettled) {
             onAllStepToolsFinished({ advanceStepOnly: true })
+            if (stream.stepSettled && typeof stream.nextStep === 'function') {
+              try { stream.nextStep() } catch {}
+            }
           }
           for (const [cid, c] of deferred) {
             const chosen = deferredTerminal.get(cid) ?? c
@@ -3387,6 +3482,15 @@ export function createAcpToolCoordinator({
           if (readyBuffer.size > 0) {
             flushReadyBuffer({ forceUnready: true })
           }
+        }
+        const afterCount = advertised.size + deferred.size + readyBuffer.size + unready.size
+        if (afterCount >= beforeCount && advertised.size === 0) {
+          deferred.clear()
+          deferredTerminal.clear()
+          readyBuffer.clear()
+          readyTerminal.clear()
+          unready.clear()
+          break
         }
       }
       onAllStepToolsFinished({ advanceStepOnly: false })
@@ -3752,8 +3856,12 @@ export async function acquireChildSession(ctx, childId, isContinuation, createMe
     }
   }
 
-  // Fallback if persistence file was manually deleted
-  return await createFreshSession(`session-acp-${randomUUID()}`)
+  // Fallback if persistence file was manually deleted: keep the requested childId when valid
+  // so the caller's open pane and ledger stay attached instead of becoming orphaned.
+  const fallbackId = (childId && /^session-acp-[A-Za-z0-9_-]{1,128}$/.test(childId))
+    ? childId
+    : `session-acp-${randomUUID()}`
+  return await createFreshSession(fallbackId)
 }
 
 function composeTaskPrompt(spec, rawTask, isResume) {
@@ -3767,6 +3875,7 @@ function composeTaskPrompt(spec, rawTask, isResume) {
 /* -------------------------------------------------------------------------- */
 
 const activeRuns = new Map()
+const startingRuns = new Set()
 const warmSessions = new Map()
 const pendingPermissions = new Map()
 /** Recent client-side composer diagnostics (mount / unmount / render-error), newest last. */
@@ -3825,6 +3934,8 @@ export function deriveHerdrSessionStatus(childId, activeRun = null, ledgerRecord
     return 'error'
   }
   if (!ledgerRecord) return 'unknown'
+  // A freshly created standalone session awaiting its first turn is idle.
+  if (ledgerRecord.standalone && Number(ledgerRecord.turn ?? 0) === 0 && !ledgerRecord.lastStopReason) return 'idle'
   // A turn that actually settled is genuinely idle; anything less is unobservable.
   if (typeof ledgerRecord.lastStopReason === 'string' && Number(ledgerRecord.turn ?? 0) > 0) return 'idle'
   return 'unknown'
@@ -3837,7 +3948,7 @@ function clearWarmSessionIdleTimer(warm) {
   }
 }
 
-export async function hibernateWarmSession(childId, reason = 'idle-timeout') {
+export async function hibernateWarmSession(childId, reason = 'idle-timeout', { immediate = false } = {}) {
   const warm = warmSessions.get(childId)
   // Approvals waiting on a process that is about to die can never be answered:
   // resolve them first so neither the Promise nor its 5-minute timer leaks.
@@ -3847,7 +3958,10 @@ export async function hibernateWarmSession(childId, reason = 'idle-timeout') {
   warmSessions.delete(childId)
   warm.disposed = true
   warm.activeTurnContext = null
-  await closeAndTerminateAcpChild(warm.agent, warm.remoteSessionId, warm.caps, warm.child)
+  await closeAndTerminateAcpChild(warm.agent, warm.remoteSessionId, warm.caps, warm.child, {
+    connection: warm.connection,
+    immediate,
+  })
   const ledger = lookupContinuationEntry(childId)
   if (ledger) {
     recordContinuationEntry(childId, {
@@ -3979,7 +4093,7 @@ export function resolvePendingPermission(childId, { optionId = '', outcome = 'se
  */
 export function resolveGitBinary(cwd = '') {
   const envGit = (process.env.DSH_ACP_GIT || process.env.DSH_GIT || '').trim()
-  if (envGit && existsSync(envGit)) return envGit
+  if (envGit && isExecutableFile(envGit)) return envGit
   const onPath = resolveExecutable('git')
   if (onPath) return onPath
   const candidates = []
@@ -4002,7 +4116,7 @@ export function resolveGitBinary(cwd = '') {
     if (base) candidates.push(join(base, 'Git', 'cmd', 'git.exe'))
   }
   for (const candidate of candidates) {
-    if (candidate && existsSync(candidate)) return candidate
+    if (candidate && isExecutableFile(candidate)) return candidate
   }
   return ''
 }
@@ -4013,10 +4127,16 @@ const checkpointDiagnostics = []
 export function recordCheckpointDiagnostic(entry) {
   try {
     checkpointDiagnostics.push({ at: Date.now(), ...entry })
-    if (checkpointDiagnostics.length > 5) checkpointDiagnostics.splice(0, checkpointDiagnostics.length - 5)
+    if (checkpointDiagnostics.length > 20) checkpointDiagnostics.splice(0, checkpointDiagnostics.length - 20)
   } catch {}
 }
-export function lastCheckpointDiagnostic() {
+export function lastCheckpointDiagnostic(childId = '') {
+  if (childId) {
+    for (let i = checkpointDiagnostics.length - 1; i >= 0; i -= 1) {
+      if (checkpointDiagnostics[i]?.childId === childId) return checkpointDiagnostics[i]
+    }
+    return null
+  }
   return checkpointDiagnostics.length > 0 ? checkpointDiagnostics[checkpointDiagnostics.length - 1] : null
 }
 export function noteGitUnavailable(ctx, cwd) {
@@ -4030,8 +4150,11 @@ export function noteGitUnavailable(ctx, cwd) {
 
 const checkpointService = createCheckpointService(resolveGitBinary, recordCheckpointDiagnostic)
 export const captureGitCheckpoint = checkpointService.captureGitCheckpoint
+export const captureGitCheckpointAsync = checkpointService.captureGitCheckpointAsync
 export const summarizeGitCheckpointDiff = checkpointService.summarizeGitCheckpointDiff
+export const summarizeGitCheckpointDiffAsync = checkpointService.summarizeGitCheckpointDiffAsync
 export const restoreGitCheckpoint = checkpointService.restoreGitCheckpoint
+export const restoreGitCheckpointAsync = checkpointService.restoreGitCheckpointAsync
 
 const quotaService = createQuotaService()
 
@@ -4039,17 +4162,29 @@ export function syncDesktopModelsToAcpProfile(homeDir = null) {
   return syncDesktopModelsToAcpProfileImpl(homeDir, () => modelCatalogCache.clear())
 }
 
-function terminateChildProcess(child) {
+function terminateChildProcess(child, { immediate = false } = {}) {
   if (!child) return
   try { child.stdin?.end?.() } catch {}
-  const timerTerm = setTimeout(() => {
+  if (immediate) {
     try { child.kill?.('SIGTERM') } catch {}
-  }, 1800)
-  timerTerm.unref?.()
+  }
+  const timerTerm = immediate
+    ? null
+    : setTimeout(() => {
+      try { child.kill?.('SIGTERM') } catch {}
+    }, 1800)
+  timerTerm?.unref?.()
   const timerKill = setTimeout(() => {
     try { child.kill?.('SIGKILL') } catch {}
-  }, 4500)
+  }, immediate ? 1500 : 4500)
   timerKill.unref?.()
+  const clearTimers = () => {
+    if (timerTerm) clearTimeout(timerTerm)
+    clearTimeout(timerKill)
+  }
+  if (child?.done && typeof child.done.finally === 'function') {
+    child.done.catch(() => {}).finally(clearTimers)
+  }
 }
 
 function lookupCachedCatalogCurrent(resolvedCommand, spec) {
@@ -4058,7 +4193,7 @@ function lookupCachedCatalogCurrent(resolvedCommand, spec) {
   return modelCatalogCache.get(baseKey)?.value?.current ?? ''
 }
 
-async function closeAndTerminateAcpChild(agent, remoteSessionId, caps, child) {
+async function closeAndTerminateAcpChild(agent, remoteSessionId, caps, child, { connection = null, immediate = false } = {}) {
   if (agent && remoteSessionId && (caps?.sessionCapabilities?.close || caps?.session_capabilities?.close)) {
     try {
       await withTimeout(
@@ -4067,11 +4202,12 @@ async function closeAndTerminateAcpChild(agent, remoteSessionId, caps, child) {
       )
     } catch {}
   }
-  terminateChildProcess(child)
+  try { connection?.close?.() } catch {}
+  terminateChildProcess(child, { immediate })
   if (child?.done && typeof child.done.then === 'function') {
     await Promise.race([
       child.done.catch(() => {}),
-      new Promise(r => setTimeout(r, 320)),
+      new Promise(r => setTimeout(r, immediate ? 1500 : 320)),
     ])
   }
 }
@@ -4133,11 +4269,31 @@ export function planSessionRouteSwitch(priorRecord, requestedAgentKey, requested
   }
 }
 
-function isReadOnlyPermissionRequest(params) {
-  const title = String(params?.toolCall?.title ?? params?.toolCall?.kind ?? '').toLowerCase()
-  const kind = String(params?.toolCall?.kind ?? '').toLowerCase()
-  return kind === 'read' || kind === 'search' || kind === 'fetch' || kind === 'think'
-    || /^(?:read|list|glob|grep|search|inspect|view|get_|find)/.test(title)
+const MUTATING_PERMISSION_KINDS = new Set([
+  'execute',
+  'edit',
+  'write',
+  'delete',
+  'move',
+  'terminal',
+  'bash',
+  'shell',
+  'command',
+  'patch',
+])
+
+const MUTATING_TITLE_PATTERN = /(?:[>|;&`]|\$\(|(?:^|[\s._-])(?:delete|remove|rm|exec|write|replace|edit|patch|modify|create|mkdir|mv|cp|chmod|chown|kill|install|uninstall|push|reset|clean|drop|truncate)\b)/i
+
+export function isReadOnlyPermissionRequest(params) {
+  const title = String(params?.toolCall?.title ?? params?.toolCall?.kind ?? '').trim().toLowerCase()
+  const kind = String(params?.toolCall?.kind ?? '').trim().toLowerCase()
+  if (kind && MUTATING_PERMISSION_KINDS.has(kind)) return false
+  if (kind === 'read' || kind === 'search' || kind === 'fetch' || kind === 'think') {
+    return !MUTATING_TITLE_PATTERN.test(title)
+  }
+  if (kind && kind !== 'other' && kind !== 'unknown') return false
+  if (!title || MUTATING_TITLE_PATTERN.test(title)) return false
+  return /^(?:read|list|glob|grep|search|inspect|view|get_|find)(?:[\s_(]|$)/.test(title)
 }
 
 async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName, options = {}) {
@@ -4163,9 +4319,10 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
   }
 
   const targetChildId = priorRecord ? priorRecord.childId : `session-acp-${randomUUID()}`
-  if (activeRuns.has(targetChildId)) {
+  if (activeRuns.has(targetChildId) || startingRuns.has(targetChildId)) {
     throw new Error(`子会话 "${targetChildId}" 当前正在运行中，请等待本轮结束或先点击「中断任务」后再发送后续消息。`)
   }
+  startingRuns.add(targetChildId)
 
   const parentSession = parentAgentOrNull?.session
     ?? (priorRecord?.parentSessionId ? ctx.sessions.get?.(priorRecord.parentSessionId) : undefined)
@@ -4174,20 +4331,26 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
   const cwd = options.cwd ?? activeSpec.cwd ?? priorRecord?.cwd ?? parentSession?.header?.cwd ?? process.cwd()
   const notifyParent = !isStandalone && options.notifyParent !== false
 
-  const acquired = await acquireChildSession(
-    ctx,
-    targetChildId,
-    Boolean(priorRecord),
-    isStandalone
-      ? { cwd }
-      : {
-        cwd,
-        ...(parentSessionId ? { parentSession: parentSessionId } : {}),
-        origin: 'subagent',
-        delegationDepth: (parentSession?.header?.delegationDepth ?? 0) + 1,
-      },
-    Number(priorRecord?.turn ?? 0),
-  )
+  let acquired
+  try {
+    acquired = await acquireChildSession(
+      ctx,
+      targetChildId,
+      Boolean(priorRecord),
+      isStandalone
+        ? { cwd }
+        : {
+          cwd,
+          ...(parentSessionId ? { parentSession: parentSessionId } : {}),
+          origin: 'subagent',
+          delegationDepth: (parentSession?.header?.delegationDepth ?? 0) + 1,
+        },
+      Number(priorRecord?.turn ?? 0),
+    )
+  } catch (acquireErr) {
+    startingRuns.delete(targetChildId)
+    throw acquireErr
+  }
 
   const childSession = acquired.childSession
   const childId = childSession.id
@@ -4365,11 +4528,13 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
     if (state.finished || state.cancelled) return false
     state.cancelled = true
     state.cancelReason = reason
-    resolvePendingPermission(childId, { outcome: 'cancelled' })
+    cancelAllPendingPermissions(childId)
     if (agent && remoteSessionId) {
       try {
         void agent.notify(methods.agent.session.cancel, { sessionId: remoteSessionId }).catch(() => {})
       } catch {}
+    } else if (child) {
+      terminateChildProcess(child, { immediate: true })
     }
     if (forceKillTimer) clearTimeout(forceKillTimer)
     forceKillTimer = setTimeout(() => {
@@ -4380,7 +4545,11 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
       if (state.finished || !liveRun || liveRun.generation !== runGeneration) return
       state.forceKilled = true
       resolveCancelGate?.({ stopReason: 'cancelled' })
-      void hibernateWarmSession(childId, 'cancel-force-kill')
+      if (warmSessions.has(childId)) {
+        void hibernateWarmSession(childId, 'cancel-force-kill', { immediate: true })
+      } else if (child) {
+        terminateChildProcess(child, { immediate: true })
+      }
     }, 650)
     forceKillTimer.unref?.()
     return true
@@ -4406,6 +4575,7 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
     status: 'working',
     cancel: cancelRun,
   })
+  startingRuns.delete(targetChildId)
   emitHubEvent('session', { childId, phase: 'started' })
 
   // Clear unseen badges when starting a new turn
@@ -4413,20 +4583,24 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
     recordContinuationEntry(childId, { unseenDone: false, unseenError: false })
   }
 
-  // Pre-turn checkpoint (T3-style hidden git ref, temp index => zero branch pollution)
-  const preCheckpoint = captureGitCheckpoint(cwd, childId, turnNo, 'pre')
+  // Pre-turn checkpoint (T3-style hidden git ref, temp index => zero branch pollution; async so host never blocks)
+  const preCheckpoint = await captureGitCheckpointAsync(cwd, childId, turnNo, 'pre')
   if (!preCheckpoint) {
-    const diag = lastCheckpointDiagnostic()
+    const diag = lastCheckpointDiagnostic(childId) || lastCheckpointDiagnostic()
     if (diag) recordContinuationEntry(childId, { checkpointDiagnostic: diag })
     if (!resolveGitBinary(cwd)) noteGitUnavailable(ctx, cwd)
   }
   if (preCheckpoint) {
+    const freshLedger = lookupContinuationEntry(childId)
+    const existingPre = Array.isArray(freshLedger?.checkpoints)
+      ? freshLedger.checkpoints
+      : (Array.isArray(priorRecord?.checkpoints) ? priorRecord.checkpoints : [])
     recordContinuationEntry(childId, {
       checkpointDiagnostic: null,
       checkpoints: [
-        ...((priorRecord?.checkpoints ?? []).filter(c => !(c.turn === turnNo && c.stage === 'pre'))),
+        ...existingPre.filter(c => !(c.turn === turnNo && c.stage === 'pre')),
         preCheckpoint,
-      ].slice(-16),
+      ].slice(-24),
     })
   }
 
@@ -4624,7 +4798,7 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
         try { syncDesktopModelsToAcpProfile() } catch {}
       }
       child = ctx.subprocess.spawn({
-        argv: [resolvedCommand, ...activeSpec.args],
+        argv: buildSpawnArgv(resolvedCommand, activeSpec.args),
         cwd,
         env: buildRichEnv(activeSpec.env),
         stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' },
@@ -4638,6 +4812,7 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
         commandKey,
         cwd,
         child,
+        connection: null,
         agent: null,
         caps: {},
         canResume: false,
@@ -4668,7 +4843,23 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
         Readable.toWeb(child.stdout),
       ))
       agent = connection.agent
+      warmEntry.connection = connection
       warmEntry.agent = agent
+      if (connection?.closed && typeof connection.closed.then === 'function') {
+        connection.closed.then(() => {
+          warmEntry.disposed = true
+          clearWarmSessionIdleTimer(warmEntry)
+          if (warmSessions.get(childId) === warmEntry) {
+            warmSessions.delete(childId)
+          }
+        }, () => {
+          warmEntry.disposed = true
+          clearWarmSessionIdleTimer(warmEntry)
+          if (warmSessions.get(childId) === warmEntry) {
+            warmSessions.delete(childId)
+          }
+        })
+      }
 
       const initResp = await withTimeout(
         agent.request(methods.agent.initialize, { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} }),
@@ -4787,6 +4978,10 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
     // OR when same-engine resume fell back to a fresh session
     let bridgeUsed = null
     let bridgeFromLabel = priorRecord?.agentId || ''
+    const effectiveBridgeMaxSeq = (typeof priorRecord?.restoreCutoffSeq === 'number' && priorRecord.restoreCutoffSeq >= 0)
+      ? Math.min(priorSeqBeforeTurn, priorRecord.restoreCutoffSeq)
+      : priorSeqBeforeTurn
+    const pendingRollbackNotice = typeof priorRecord?.restoreNotice === 'string' ? priorRecord.restoreNotice : ''
     if (options.initialBridge?.hasContent) {
       bridgeUsed = options.initialBridge
       bridgeFromLabel = options.initialBridgeFrom || 'dsh-main'
@@ -4795,17 +4990,17 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
         `[已接收 DSH 会话上下文移交：${bridgeFromLabel} → ${activeSpec.name}${resolvedAppliedModel ? ` (${resolvedAppliedModel})` : ''}]\n`,
       )
     } else if (routePlan.isCrossEngine && turnNo > 1) {
-      // If resume succeeded on target engine, use incremental bridge; if fresh session on target engine, bridge from seq -1 up to priorSeqBeforeTurn
+      // If resume succeeded on target engine, use incremental bridge; if fresh session on target engine, bridge from seq -1 up to effectiveBridgeMaxSeq
       bridgeUsed = resumed
         ? crossEngineBridge
-        : buildContextBridge(childSession, -1, 20_000, priorSeqBeforeTurn)
+        : buildContextBridge(childSession, -1, 20_000, effectiveBridgeMaxSeq)
       const prevLabel = priorRecord?.label || routePlan.prevAgentId || '原引擎'
       stream.append(
         'reasoning',
         `[已切换引擎：${prevLabel} → ${activeSpec.name}${resolvedAppliedModel ? ` (${resolvedAppliedModel})` : ''}${resumed ? ' · 增量接续' : ' · 已携带上下文交接'}]\n`,
       )
     } else if (!resumed && turnNo > 1 && priorRecord && !routePlan.isCrossEngine) {
-      bridgeUsed = buildContextBridge(childSession, -1, 20_000, priorSeqBeforeTurn)
+      bridgeUsed = buildContextBridge(childSession, -1, 20_000, effectiveBridgeMaxSeq)
     } else if (routePlan.isModelOrReasoningSwitch && !routePlan.isCrossEngine) {
       stream.append(
         'reasoning',
@@ -4813,12 +5008,16 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
       )
     }
 
-    if (bridgeUsed?.hasContent) {
-      const prefix = formatContextBridgePrefix(bridgeUsed.bridge, {
-        fromEngine: bridgeFromLabel,
-        toEngine: activeAgentKey,
-        cwd,
-      })
+    if (bridgeUsed?.hasContent || pendingRollbackNotice) {
+      const prefix = formatContextBridgePrefix(
+        bridgeUsed?.bridge || { version: 1, fromSeq: -1, throughSeq: effectiveBridgeMaxSeq, rollingSummary: '', recentTurns: [], taskState: '', unfinishedPlan: '', keyFiles: [], toolResults: [], truncated: false },
+        {
+          fromEngine: bridgeFromLabel,
+          toEngine: activeAgentKey,
+          cwd,
+          rollbackNotice: pendingRollbackNotice,
+        },
+      )
       finalPromptText = `${prefix}\n\nACP_HUB_CURRENT_USER_MESSAGE_BEGIN\n${basePromptText}\nACP_HUB_CURRENT_USER_MESSAGE_END`
     }
 
@@ -4842,6 +5041,8 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
       model: resolvedAppliedModel,
       reasoning: resolvedAppliedReasoning,
       pendingSwitch: null,
+      restoreCutoffSeq: null,
+      restoreNotice: '',
       generation: runGeneration,
       standalone: isStandalone,
       cwd,
@@ -4969,17 +5170,20 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
         }
         publishMirrorStatus(ctx, mirrorAgent, 'idle')
 
-        // Post-turn checkpoint as an outbox-style effect: readers treat the missing snapshot as
-        // `checkpointPending` until this commits, and it never affects the run's outcome.
+        // Post-turn checkpoint as an outbox-style async effect: yield first so turn settlement
+        // and `activeRuns` cleanup never wait on git I/O, and use async git calls so host stays responsive.
         void (async () => {
+          await new Promise(resolveImmediate => setImmediate(resolveImmediate))
+          if (deletedSessionIds.has(childId)) return
           try {
-            const postCheckpoint = captureGitCheckpoint(cwd, childId, turnNo, 'post')
+            const postCheckpoint = await captureGitCheckpointAsync(cwd, childId, turnNo, 'post')
             const checkpointDiff = (preCheckpoint && postCheckpoint)
-              ? summarizeGitCheckpointDiff(cwd, preCheckpoint.treeSha, postCheckpoint.treeSha, {
+              ? await summarizeGitCheckpointDiffAsync(cwd, preCheckpoint.treeSha, postCheckpoint.treeSha, {
                 untrackedExcluded: preCheckpoint.includesUntracked === false
                   || postCheckpoint.includesUntracked === false,
               })
               : null
+            if (deletedSessionIds.has(childId)) return
             const latestLedger = lookupContinuationEntry(childId)
             const existingCheckpoints = Array.isArray(latestLedger?.checkpoints) ? latestLedger.checkpoints : []
             const checkpointHistory = [
@@ -4988,7 +5192,7 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
                 ? [preCheckpoint]
                 : []),
               ...(postCheckpoint ? [postCheckpoint] : []),
-            ].slice(-16)
+            ].slice(-24)
             const existingDiffs = (latestLedger?.checkpointDiffs && typeof latestLedger.checkpointDiffs === 'object')
               ? latestLedger.checkpointDiffs
               : {}
@@ -5007,9 +5211,10 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
             })
           } catch (effectErr) {
             ctx.logger?.warn?.(`acp-hub: post-turn checkpoint for ${childId} failed: ${String(effectErr?.message ?? effectErr)}`)
+            const diag = lastCheckpointDiagnostic(childId) || lastCheckpointDiagnostic()
             recordContinuationEntry(childId, {
               checkpointPending: false,
-              ...(lastCheckpointDiagnostic() ? { checkpointDiagnostic: lastCheckpointDiagnostic() } : {}),
+              ...(diag ? { checkpointDiagnostic: diag } : {}),
             })
           }
         })()
@@ -5093,9 +5298,10 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
         }
       } finally {
         clearForceKillTimer()
-        // Any permission approval still waiting on this turn can never be answered now:
-        // resolve it so `pendingPermissions` and its 5-minute timer never leak.
-        resolvePendingPermission(childId, { outcome: 'cancelled' })
+        startingRuns.delete(targetChildId)
+        // Any permission approvals still waiting on this turn can never be answered now:
+        // cancel all of them so `pendingPermissions` and their 5-minute timers never leak.
+        cancelAllPendingPermissions(childId)
         if (warmEntry && !warmEntry.disposed) {
           warmEntry.activeTurnContext = null
         }
@@ -5124,9 +5330,26 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
     }
   } catch (error) {
     state.finished = true
+    clearForceKillTimer()
+    startingRuns.delete(targetChildId)
+    cancelAllPendingPermissions(childId)
+    if (warmEntry) {
+      warmEntry.disposed = true
+      warmEntry.activeTurnContext = null
+      clearWarmSessionIdleTimer(warmEntry)
+      if (warmSessions.get(childId) === warmEntry) {
+        warmSessions.delete(childId)
+      }
+      try { warmEntry.connection?.close?.() } catch {}
+    }
     if (activeRuns.get(childId)?.generation === runGeneration) {
       activeRuns.delete(childId)
     }
+    recordContinuationEntry(childId, {
+      lastStopReason: state.cancelled ? 'cancelled' : 'error',
+      unseenError: !state.cancelled,
+      lastTurnAt: Date.now(),
+    })
     emitHubEvent('session', { childId, phase: 'startup-error' })
     coordinator.flushAllIncomplete('ACP failed to start')
     stream.append('text', `ACP startup error: ${String(error?.message ?? error)}`)
@@ -5134,7 +5357,7 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
     childSession.append('step/end', { turn: turnNo, step: stream.step })
     childSession.append('turn/end', { turn: turnNo, reason: { kind: 'error' } })
     publishMirrorStatus(ctx, mirrorAgent, 'idle')
-    terminateChildProcess(child)
+    terminateChildProcess(child, { immediate: true })
     await persistence?.close?.()
     throw error
   }
@@ -5145,6 +5368,7 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
 /* -------------------------------------------------------------------------- */
 
 const modelCatalogCache = new Map()
+const inflightCatalogProbes = new Map()
 
 function withTimeout(promise, ms, onTimeout) {
   let timer
@@ -5211,51 +5435,59 @@ export async function probeAcpCatalog(ctx, spec, { forceRefresh = false, targetM
     }
   }
 
-  const slashCommands = []
-  const child = ctx.subprocess.spawn({
-    argv: [resolvedCommand, ...spec.args],
-    cwd: spec.cwd ?? process.cwd(),
-    env: buildRichEnv(spec.env),
-    stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'ignore' },
-    graceMs: 1000,
-  })
-  if (!child.stdin || !child.stdout) throw new Error('ACP catalog process did not expose stdio')
+  const probeKey = `${baseKey}\u0000${effectiveModel}`
+  if (!forceRefresh && inflightCatalogProbes.has(probeKey)) {
+    return await inflightCatalogProbes.get(probeKey)
+  }
 
-  const app = createAcpClientApp({ name: 'dsh-acp-hub-catalog' })
-    .onNotification(methods.client.session.update, ({ params }) => {
-      const update = params?.update
-      if (update?.sessionUpdate === 'available_commands_update' && Array.isArray(update.availableCommands)) {
-        for (const cmd of update.availableCommands) {
-          if (cmd && typeof cmd.name === 'string' && !slashCommands.some(c => c.name === cmd.name)) {
-            slashCommands.push({
-              name: cmd.name,
-              description: typeof cmd.description === 'string' ? cmd.description.slice(0, 120) : '',
-            })
-          }
-        }
-      }
-      return Promise.resolve()
+  const runProbe = async () => {
+    const slashCommands = []
+    const probeCwd = spec.cwd ?? resolveDefaultWorkspaceCwd(ctx)
+    const child = ctx.subprocess.spawn({
+      argv: buildSpawnArgv(resolvedCommand, spec.args),
+      cwd: probeCwd,
+      env: buildRichEnv(spec.env),
+      stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'ignore' },
+      graceMs: 1000,
     })
+    let connection = null
+    try {
+      if (!child.stdin || !child.stdout) throw new Error('ACP catalog process did not expose stdio')
 
-  const connection = app.connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)))
-  const agent = connection.agent
-  try {
-    const initResp = await withTimeout(
-      agent.request(methods.agent.initialize, { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} }),
-      12_000,
-      () => terminateChildProcess(child),
-    )
-    const session = await withTimeout(
-      agent.request(methods.agent.session.new, { cwd: spec.cwd ?? process.cwd(), mcpServers: [] }),
-      15_000,
-      () => terminateChildProcess(child),
-    )
-    await new Promise(r => setTimeout(r, 100))
+      const app = createAcpClientApp({ name: 'dsh-acp-hub-catalog' })
+        .onNotification(methods.client.session.update, ({ params }) => {
+          const update = params?.update
+          if (update?.sessionUpdate === 'available_commands_update' && Array.isArray(update.availableCommands)) {
+            for (const cmd of update.availableCommands) {
+              if (cmd && typeof cmd.name === 'string' && !slashCommands.some(c => c.name === cmd.name)) {
+                slashCommands.push({
+                  name: cmd.name,
+                  description: typeof cmd.description === 'string' ? cmd.description.slice(0, 120) : '',
+                })
+              }
+            }
+          }
+          return Promise.resolve()
+        })
 
-    let options = Array.isArray(session.configOptions) ? session.configOptions : []
-    const modelOption = findModelConfigOption(options)
-    const modeOption = findModeConfigOption(options)
-    let reasoningOption = findReasoningConfigOption(options)
+      connection = app.connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)))
+      const agent = connection.agent
+      const initResp = await withTimeout(
+        agent.request(methods.agent.initialize, { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} }),
+        12_000,
+        () => terminateChildProcess(child, { immediate: true }),
+      )
+      const session = await withTimeout(
+        agent.request(methods.agent.session.new, { cwd: probeCwd, mcpServers: [] }),
+        15_000,
+        () => terminateChildProcess(child, { immediate: true }),
+      )
+      await new Promise(r => setTimeout(r, 100))
+
+      let options = Array.isArray(session.configOptions) ? session.configOptions : []
+      const modelOption = findModelConfigOption(options)
+      const modeOption = findModeConfigOption(options)
+      let reasoningOption = findReasoningConfigOption(options)
 
     // Map per-model effortOptions from session.models.availableModels._meta if present (keep raw identifier, no translation)
     const availMetaByModel = new Map()
@@ -5374,7 +5606,7 @@ export async function probeAcpCatalog(ctx, spec, { forceRefresh = false, targetM
       slashCommands,
     }
 
-    const byModel = cached?.byModel ?? new Map()
+    const byModel = forceRefresh ? new Map() : (cached?.byModel ?? new Map())
     if (probedModel) {
       byModel.set(probedModel, { reasoning, reasoningCurrent })
     }
@@ -5385,8 +5617,18 @@ export async function probeAcpCatalog(ctx, spec, { forceRefresh = false, targetM
     } catch {}
     return value
   } finally {
-    terminateChildProcess(child)
+    try { connection?.close?.() } catch {}
+    terminateChildProcess(child, { immediate: true })
   }
+  }
+
+  const inflightPromise = runProbe().finally(() => {
+    if (inflightCatalogProbes.get(probeKey) === inflightPromise) {
+      inflightCatalogProbes.delete(probeKey)
+    }
+  })
+  inflightCatalogProbes.set(probeKey, inflightPromise)
+  return await inflightPromise
 }
 
 /* -------------------------------------------------------------------------- */
@@ -5565,16 +5807,22 @@ export function resolveDefaultWorkspaceCwd(ctx) {
  * ledger row and its persisted session directory. Runs inside the DSH host process, which
  * has the filesystem permission the agent shell does not.
  */
+const SAFE_ACP_SESSION_ID_RE = /^session-acp-[A-Za-z0-9_-]{1,128}$/
+
 export async function deleteAcpSession(ctx, rawChildId) {
   const ledger = lookupContinuationEntry(rawChildId)
   const childId = ledger?.childId || String(rawChildId ?? '').trim()
-  if (!childId || !/^session-acp-/.test(childId)) {
+  if (!childId || !SAFE_ACP_SESSION_ID_RE.test(childId)) {
     throw new Error('无效的 ACP 会话 ID')
   }
   const run = activeRuns.get(childId)
   // Mark the id dead *before* cancelling: the run's settlement path writes the ledger
   // asynchronously, and without the tombstone a quick delete re-creates the row.
   deletedSessionIds.add(childId)
+  if (deletedSessionIds.size > 500) {
+    const first = deletedSessionIds.values().next().value
+    if (first) deletedSessionIds.delete(first)
+  }
   if (run) {
     try { run.cancel('session-deleted') } catch {}
     // Give the run a bounded chance to release its session directory/ledger before
@@ -5585,7 +5833,7 @@ export async function deleteAcpSession(ctx, rawChildId) {
     }
   }
   cancelAllPendingPermissions(childId)
-  await hibernateWarmSession(childId, 'session-deleted')
+  await hibernateWarmSession(childId, 'session-deleted', { immediate: true })
 
   const sessions = readContinuationLedger()
   if (sessions[childId]) {
@@ -5595,11 +5843,14 @@ export async function deleteAcpSession(ctx, rawChildId) {
 
   // Remove the persisted session directory, wherever its encoded cwd root lives.
   const removedDirs = []
-  const sessionsRoot = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'sessions')
+  const sessionsRoot = resolve(dshHomeRoot(), 'sessions')
   try {
     if (existsSync(sessionsRoot)) {
       for (const group of readdirSync(sessionsRoot)) {
-        const dir = join(sessionsRoot, group, childId)
+        const groupRoot = resolve(sessionsRoot, group)
+        const dir = resolve(groupRoot, childId)
+        // Defense-in-depth containment check against path traversal.
+        if (!dir.startsWith(`${groupRoot}${sep}`) || basename(dir) !== childId) continue
         if (existsSync(dir)) {
           rmSync(dir, { recursive: true, force: true })
           removedDirs.push(dir)
@@ -5734,10 +5985,16 @@ export async function handoffSessionToAcp(ctx, agentsMap, {
   const cwd = String(explicitCwd ?? '').trim() || source.cwd || spec.cwd || resolveDefaultWorkspaceCwd(ctx)
   const effectiveModel = typeof model === 'string' && model.trim() ? model.trim() : (spec.model || '')
   const effectiveReasoning = typeof reasoning === 'string' && reasoning.trim() ? reasoning.trim() : (spec.reasoning || '')
-  const effectivePrompt = String(prompt ?? '').trim()
+  const userPrompt = String(prompt ?? '').trim()
+  const effectivePrompt = userPrompt
     || (initialBridge.hasContent
       ? '请承接上方 DSH 会话的任务脉络与当前进度，简要确认你理解的现状并继续推进下一步工作。'
       : '请检查当前工作区并说明可以如何继续推进任务。')
+  const titleSource = userPrompt
+    || String(source.title ?? '').trim()
+    || initialBridge.bridge?.recentTurns?.find(t => t.role === 'user')?.text
+    || ''
+  const sessionTitle = deriveSessionTitleFromPrompt(titleSource, `${spec.name} 接力会话`)
   const normalizedLocation = location === 'ad-hoc' ? 'ad-hoc' : 'project'
   const childId = `session-acp-${randomUUID()}`
 
@@ -5745,7 +6002,7 @@ export async function handoffSessionToAcp(ctx, agentsMap, {
   const agentPreset = await resolveDefaultAgentPresetId(ctx)
   const acquired = await acquireChildSession(ctx, childId, false, {
     cwd,
-    title: deriveSessionTitleFromPrompt(effectivePrompt, `${spec.name} 接力会话`),
+    title: sessionTitle,
     ...(agentPreset ? { agentPreset } : {}),
   }, 0)
   await acquired.persistence?.close?.()
@@ -5757,7 +6014,7 @@ export async function handoffSessionToAcp(ctx, agentsMap, {
     handoffFromSessionId: String(sourceSessionId ?? '').trim(),
     agentId: spec.id,
     label: spec.name,
-    title: deriveSessionTitleFromPrompt(effectivePrompt, `${spec.name} 接力会话`),
+    title: sessionTitle,
     model: effectiveModel,
     reasoning: effectiveReasoning,
     pendingSwitch: null,
@@ -5776,15 +6033,24 @@ export async function handoffSessionToAcp(ctx, agentsMap, {
     model: effectiveModel,
     reasoning: effectiveReasoning,
   }
-  const started = await runAcpFn(null, ctx, effectiveSpec, effectivePrompt, spec.id, 'handoff_to_acp', {
-    resumeChildId: childId,
-    standalone: true,
-    notifyParent: false,
-    cwd,
-    agentsMap,
-    initialBridge,
-    initialBridgeFrom: sourceSessionId ? `dsh:${String(sourceSessionId).slice(0, 20)}` : 'dsh-main',
-  })
+  let started
+  try {
+    started = await runAcpFn(null, ctx, effectiveSpec, effectivePrompt, spec.id, 'handoff_to_acp', {
+      resumeChildId: childId,
+      standalone: true,
+      notifyParent: false,
+      cwd,
+      agentsMap,
+      initialBridge,
+      initialBridgeFrom: sourceSessionId ? `dsh:${String(sourceSessionId).slice(0, 20)}` : 'dsh-main',
+    })
+  } catch (handoffErr) {
+    const ledgerNow = lookupContinuationEntry(childId)
+    if (ledgerNow && Number(ledgerNow.turn ?? 0) === 0 && !activeRuns.has(childId)) {
+      try { await deleteAcpSession(ctx, childId) } catch {}
+    }
+    throw handoffErr
+  }
 
   return {
     childId: started?.childId || childId,
@@ -5813,9 +6079,10 @@ export function apply(ctx, config = {}) {
   const perAgentDisposers = new Map()
 
   const reconcileAgentRegistrations = () => {
+    const signatureOf = (spec) => `${spec.name || ''}\u0000${spec.model || ''}\u0000${spec.allowResume !== false}`
     for (const [id, disp] of perAgentDisposers.entries()) {
       const spec = agentsMap.get(id)
-      if (!spec || spec.enabled === false) {
+      if (!spec || spec.enabled === false || disp.sig !== signatureOf(spec)) {
         try { disp.tool?.() } catch {}
         try { disp.cmd?.() } catch {}
         perAgentDisposers.delete(id)
@@ -5837,7 +6104,7 @@ export function apply(ctx, config = {}) {
       } catch (error) {
         ctx.logger?.warn?.(`acp-hub: command register "/${id}" skipped: ${String(error?.message ?? error)}`)
       }
-      perAgentDisposers.set(id, { tool: toolDisp, cmd: cmdDisp })
+      perAgentDisposers.set(id, { tool: toolDisp, cmd: cmdDisp, sig: signatureOf(spec) })
     }
   }
 
@@ -6165,10 +6432,12 @@ export function apply(ctx, config = {}) {
       if (target === 'all') {
         return await hibernateIdleWarmSessions('tool-hibernate-all')
       }
-      if (activeRuns.has(target)) {
-        throw new Error(`ACP 会话 "${target}" 正在运行，无法休眠`)
+      const ledger = lookupContinuationEntry(target)
+      const canonicalId = ledger?.childId || target
+      if (activeRuns.has(canonicalId) || hasPendingPermission(canonicalId)) {
+        throw new Error(`ACP 会话 "${canonicalId}" 正在运行或等待审批，无法休眠`)
       }
-      const done = await hibernateWarmSession(target, 'tool-hibernate')
+      const done = await hibernateWarmSession(canonicalId, 'tool-hibernate')
       return { hibernated: done ? 1 : 0, skipped: 0 }
     },
   }), 'acp-hub: acp_hibernate tool')
@@ -6232,9 +6501,8 @@ export function apply(ctx, config = {}) {
     async execute(args) {
       const ledger = lookupContinuationEntry(args?.childId)
       if (!ledger) throw new Error(`未找到该 ACP 会话记录 "${args?.childId || ''}"`)
-      // Prefer the live diagnostic; fall back to the one persisted on the session so a
-      // failure remains explainable after a plugin reload.
-      const diag = lastCheckpointDiagnostic() || ledger.checkpointDiagnostic || null
+      // Prefer session-scoped diagnostic so failures never leak across unrelated sessions.
+      const diag = lastCheckpointDiagnostic(ledger.childId) || ledger.checkpointDiagnostic || null
       return {
         childId: ledger.childId,
         gitAvailable: Boolean(resolveGitBinary(ledger.cwd || '')),
@@ -6255,12 +6523,12 @@ export function apply(ctx, config = {}) {
       input: { hint: '[agentId] [补充说明]' },
       handler: async ({ rawInput, session, agent }) => {
         const raw = typeof rawInput === 'string' ? rawInput.trim() : ''
-        const parts = raw ? raw.split(/\s+/) : []
+        const leadMatch = /^(\S+)(?:\s+([\s\S]*))?$/.exec(raw)
         let targetAgent = ''
         let prompt = raw
-        if (parts.length > 0 && agentsMap.has(parts[0].toLowerCase())) {
-          targetAgent = parts[0].toLowerCase()
-          prompt = parts.slice(1).join(' ').trim()
+        if (leadMatch && agentsMap.has(leadMatch[1].toLowerCase())) {
+          targetAgent = leadMatch[1].toLowerCase()
+          prompt = (leadMatch[2] || '').trim()
         }
         const sourceSessionId = session?.id || agent?.session?.id || ''
         try {
@@ -6389,9 +6657,10 @@ export function apply(ctx, config = {}) {
       status: deriveHerdrSessionStatus(cid, active, rec, Boolean(pendingPerm)),
       warm: Boolean(warm && !warm.disposed),
       hibernated: Boolean(rec?.hibernatedAt) && !warm,
-      checkpoints: Array.isArray(rec?.checkpoints) ? rec.checkpoints.slice(-12) : [],
+      checkpoints: Array.isArray(rec?.checkpoints) ? rec.checkpoints.slice(-24) : [],
       checkpointDiffs: (rec?.checkpointDiffs && typeof rec.checkpointDiffs === 'object') ? rec.checkpointDiffs : {},
       lastCheckpointDiff: rec?.lastCheckpointDiff ?? null,
+      checkpointDiagnostic: lastCheckpointDiagnostic(cid) || rec?.checkpointDiagnostic || null,
       checkpointPending: Boolean(rec?.checkpointPending),
       pendingPermission: pendingPerm
         ? {
@@ -6424,6 +6693,7 @@ export function apply(ctx, config = {}) {
         let unsubscribe = null
         let heartbeat = null
         let closed = false
+        let abortCleanup = null
         const stream = new ReadableStream({
           start(controller) {
             const safeSend = (eventName, data) => {
@@ -6445,8 +6715,13 @@ export function apply(ctx, config = {}) {
                 try { unsubscribe() } catch {}
                 unsubscribe = null
               }
+              if (abortCleanup && request?.signal) {
+                try { request.signal.removeEventListener('abort', abortCleanup) } catch {}
+                abortCleanup = null
+              }
               try { controller.close() } catch {}
             }
+            abortCleanup = cleanup
             // Immediate snapshot so every mounted UI component (sidebar rows, composer,
             // delegation cards, panel) hydrates without waiting for any poll interval.
             safeSend('snapshot', {
@@ -6492,7 +6767,7 @@ export function apply(ctx, config = {}) {
             heartbeat.unref?.()
             if (request?.signal) {
               if (request.signal.aborted) cleanup()
-              else request.signal.addEventListener('abort', cleanup, { once: true })
+              else request.signal.addEventListener('abort', abortCleanup, { once: true })
             }
           },
           cancel() {
@@ -6504,6 +6779,10 @@ export function apply(ctx, config = {}) {
             if (unsubscribe) {
               try { unsubscribe() } catch {}
               unsubscribe = null
+            }
+            if (abortCleanup && request?.signal) {
+              try { request.signal.removeEventListener('abort', abortCleanup) } catch {}
+              abortCleanup = null
             }
           },
         })
@@ -6590,12 +6869,13 @@ export function apply(ctx, config = {}) {
       methods: ['GET'],
       requestBody: 'buffered',
       fetch: async (request) => {
-        const childId = (new URL(request.url, 'http://acp-hub.invalid').searchParams.get('childId') ?? '').trim()
-        if (!childId) return jsonResponse(200, { ok: false, error: 'missing childId' })
-        const ledger = lookupContinuationEntry(childId)
+        const rawChildId = (new URL(request.url, 'http://acp-hub.invalid').searchParams.get('childId') ?? '').trim()
+        if (!rawChildId) return jsonResponse(200, { ok: false, error: 'missing childId' })
+        const ledger = lookupContinuationEntry(rawChildId)
+        const canonicalId = ledger?.childId || rawChildId
         return jsonResponse(200, {
           ok: true,
-          session: buildSessionLiveEntry(childId, ledger),
+          session: buildSessionLiveEntry(canonicalId, ledger),
         })
       },
     },
@@ -6847,13 +7127,18 @@ export function apply(ctx, config = {}) {
         ok: true,
         presets: PRESET_TEMPLATES.map((tpl) => {
           let resolvedCommand = null
+          let matchedCandidate = ''
           for (const candidate of tpl.candidates) {
             const hit = resolveExecutable(candidate)
             if (hit) {
               resolvedCommand = hit
+              matchedCandidate = candidate
               break
             }
           }
+          const isPlainDshFallback = tpl.id === 'dsh-acp' && (matchedCandidate === 'dsh' || !resolvedCommand)
+          const effectiveArgs = isPlainDshFallback ? ['--profile', 'acp'] : (tpl.args ?? [])
+          const effectiveEnv = isPlainDshFallback ? {} : (tpl.env ?? {})
           return {
             id: tpl.id,
             name: tpl.name,
@@ -6862,9 +7147,9 @@ export function apply(ctx, config = {}) {
             resolvedCommand,
             installed: Boolean(resolvedCommand),
             alreadyAdded: agentsMap.has(tpl.id),
-            args: tpl.args,
-            env: tpl.env ?? {},
-            commandLine: formatCommandLine(resolvedCommand ?? tpl.candidates[tpl.candidates.length - 1], tpl.args ?? []),
+            args: effectiveArgs,
+            env: effectiveEnv,
+            commandLine: formatCommandLine(resolvedCommand ?? tpl.candidates[tpl.candidates.length - 1], effectiveArgs),
             permission: tpl.permission,
             whenToUse: tpl.whenToUse,
             loginHint: tpl.loginHint,
@@ -6878,7 +7163,7 @@ export function apply(ctx, config = {}) {
       requestBody: 'buffered',
       fetch: async (request) => {
         const url = new URL(request.url, 'http://acp-hub.invalid')
-        const id = (url.searchParams.get('id') ?? '').trim()
+        const id = (url.searchParams.get('id') ?? '').trim().toLowerCase()
         const forceRefresh = url.searchParams.get('refresh') === '1'
         const targetModel = (url.searchParams.get('model') ?? '').trim()
         const spec = agentsMap.get(id)
@@ -6896,7 +7181,7 @@ export function apply(ctx, config = {}) {
       methods: ['GET'],
       requestBody: 'buffered',
       fetch: async (request) => {
-        const id = (new URL(request.url, 'http://acp-hub.invalid').searchParams.get('id') ?? '').trim()
+        const id = (new URL(request.url, 'http://acp-hub.invalid').searchParams.get('id') ?? '').trim().toLowerCase()
         const spec = agentsMap.get(id)
         if (!spec) return jsonResponse(200, { ok: false, error: `未知 ACP 智能体: ${id}` })
         try {
@@ -6996,7 +7281,9 @@ export function apply(ctx, config = {}) {
         if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
           return jsonResponse(200, { ok: false, error: 'agents must be an object' })
         }
-        for (const [id, raw] of Object.entries(incoming)) {
+        for (const [rawId, raw] of Object.entries(incoming)) {
+          const id = String(rawId ?? '').trim().toLowerCase()
+          if (!AGENT_ID_PATTERN.test(id) || RESERVED_TOOL_NAMES.has(id)) continue
           const existing = agentsMap.get(id)
           const next = normalizeAgentEntry(id, raw, existing)
           if (next) {
@@ -7023,7 +7310,9 @@ export function apply(ctx, config = {}) {
           }
           return jsonResponse(200, { ok: true, stopped })
         }
-        const hit = activeRuns.get(childId)
+        const ledger = lookupContinuationEntry(childId)
+        const canonicalId = ledger?.childId || childId
+        const hit = activeRuns.get(canonicalId)
         if (!hit) return jsonResponse(200, { ok: false, error: '该子任务已结束或不存在' })
         hit.cancel('ui-cancel')
         return jsonResponse(200, { ok: true, stopped: 1 })
@@ -7035,28 +7324,47 @@ export function apply(ctx, config = {}) {
       requestBody: 'buffered',
       fetch: async (request) => {
         const body = await readJsonBody(request)
-        const childId = typeof body?.childId === 'string' ? body.childId.trim() : ''
-        if (!childId) return jsonResponse(200, { ok: false, error: 'missing childId' })
-        const entry = firstPendingPermission(childId)
-        if (!entry) return jsonResponse(200, { ok: false, error: '该会话当前没有待审批的权限请求' })
+        const rawChildId = typeof body?.childId === 'string' ? body.childId.trim() : ''
+        if (!rawChildId) return jsonResponse(200, { ok: false, error: 'missing childId' })
+        const ledger = lookupContinuationEntry(rawChildId)
+        const childId = ledger?.childId || rawChildId
+        if (body?.rejectAll === true) {
+          const cancelled = cancelAllPendingPermissions(childId)
+          if (cancelled === 0) return jsonResponse(200, { ok: false, error: '该会话当前没有待审批的权限请求' })
+          return jsonResponse(200, { ok: true, resolved: 'cancelled-all', cancelled })
+        }
+        const requestId = typeof body?.requestId === 'string' ? body.requestId.trim() : ''
+        const bucket = pendingPermissions.get(childId)
+        if (!bucket || bucket.size === 0) {
+          return jsonResponse(200, { ok: false, error: '该会话当前没有待审批的权限请求' })
+        }
+        const entry = requestId ? (bucket.get(requestId) || null) : firstPendingPermission(childId)
+        if (!entry) {
+          return jsonResponse(200, { ok: false, error: '该权限请求已失效或已被处理（未误操作其它并行请求）' })
+        }
         let optionId = typeof body?.optionId === 'string' ? body.optionId.trim() : ''
         const decision = typeof body?.decision === 'string' ? body.decision.trim() : ''
+        if (optionId && !entry.options.some(o => o.optionId === optionId)) {
+          return jsonResponse(200, { ok: false, error: '无效的权限选项 ID' })
+        }
         if (!optionId && decision) {
           if (decision === 'reject') {
             const rejectOpt = entry.options.find(o => o.kind === 'reject_once' || o.kind === 'reject_always')
             optionId = rejectOpt?.optionId || ''
           } else if (decision === 'allow') {
             const allowOpt = entry.options.find(o => o.kind === 'allow_once' || o.kind === 'allow_always')
-              || entry.options[0]
-            optionId = allowOpt?.optionId || ''
+            if (!allowOpt) {
+              return jsonResponse(200, { ok: false, error: '该请求未提供允许选项，请显式选择具体按钮' })
+            }
+            optionId = allowOpt.optionId
           }
         }
         if (!optionId) {
-          resolvePendingPermission(childId, { outcome: 'cancelled' })
-          return jsonResponse(200, { ok: true, resolved: 'cancelled' })
+          resolvePendingPermission(childId, { outcome: 'cancelled', requestId: entry.requestId })
+          return jsonResponse(200, { ok: true, resolved: 'cancelled', requestId: entry.requestId })
         }
-        resolvePendingPermission(childId, { optionId })
-        return jsonResponse(200, { ok: true, resolved: 'selected', optionId })
+        resolvePendingPermission(childId, { optionId, requestId: entry.requestId })
+        return jsonResponse(200, { ok: true, resolved: 'selected', optionId, requestId: entry.requestId })
       },
     },
     {
@@ -7065,12 +7373,13 @@ export function apply(ctx, config = {}) {
       requestBody: 'buffered',
       fetch: async (request) => {
         const body = await readJsonBody(request)
-        const childId = typeof body?.childId === 'string' ? body.childId.trim() : ''
-        if (!childId) return jsonResponse(200, { ok: false, error: 'missing childId' })
-        const ledger = lookupContinuationEntry(childId)
+        const rawChildId = typeof body?.childId === 'string' ? body.childId.trim() : ''
+        if (!rawChildId) return jsonResponse(200, { ok: false, error: 'missing childId' })
+        const ledger = lookupContinuationEntry(rawChildId)
         if (!ledger) return jsonResponse(200, { ok: false, error: '未找到该 ACP 会话记录' })
-        recordContinuationEntry(childId, { unseenDone: false, unseenError: false })
-        return jsonResponse(200, { ok: true, status: 'idle' })
+        const canonicalId = ledger.childId
+        recordContinuationEntry(canonicalId, { unseenDone: false, unseenError: false })
+        return jsonResponse(200, { ok: true, childId: canonicalId, status: 'idle' })
       },
     },
     {
@@ -7079,8 +7388,8 @@ export function apply(ctx, config = {}) {
       requestBody: 'buffered',
       fetch: async (request) => {
         const body = await readJsonBody(request)
-        const childId = typeof body?.childId === 'string' ? body.childId.trim() : ''
-        if (childId === 'all') {
+        const rawChildId = typeof body?.childId === 'string' ? body.childId.trim() : ''
+        if (rawChildId === 'all') {
           const result = await hibernateIdleWarmSessions('ui-hibernate-all')
           return jsonResponse(200, {
             ok: true,
@@ -7089,12 +7398,14 @@ export function apply(ctx, config = {}) {
             ...(result.skipped > 0 ? { note: `${result.skipped} 个会话正在运行或等待审批，已跳过` } : {}),
           })
         }
-        if (!childId) return jsonResponse(200, { ok: false, error: 'missing childId' })
-        if (activeRuns.has(childId)) {
-          return jsonResponse(200, { ok: false, error: '该会话正在运行，无法休眠' })
+        if (!rawChildId) return jsonResponse(200, { ok: false, error: 'missing childId' })
+        const ledger = lookupContinuationEntry(rawChildId)
+        const canonicalId = ledger?.childId || rawChildId
+        if (activeRuns.has(canonicalId) || hasPendingPermission(canonicalId)) {
+          return jsonResponse(200, { ok: false, error: '该会话正在运行或等待审批，无法休眠' })
         }
-        const done = await hibernateWarmSession(childId, 'ui-hibernate')
-        return jsonResponse(200, { ok: true, hibernated: done })
+        const done = await hibernateWarmSession(canonicalId, 'ui-hibernate')
+        return jsonResponse(200, { ok: true, childId: canonicalId, hibernated: done })
       },
     },
     {
@@ -7102,13 +7413,14 @@ export function apply(ctx, config = {}) {
       methods: ['GET'],
       requestBody: 'buffered',
       fetch: async (request) => {
-        const childId = (new URL(request.url, 'http://acp-hub.invalid').searchParams.get('childId') ?? '').trim()
-        if (!childId) return jsonResponse(200, { ok: false, error: 'missing childId' })
-        const ledger = lookupContinuationEntry(childId)
+        const rawChildId = (new URL(request.url, 'http://acp-hub.invalid').searchParams.get('childId') ?? '').trim()
+        if (!rawChildId) return jsonResponse(200, { ok: false, error: 'missing childId' })
+        const ledger = lookupContinuationEntry(rawChildId)
         if (!ledger) return jsonResponse(200, { ok: false, error: '未找到该 ACP 会话记录' })
+        const canonicalId = ledger.childId
         return jsonResponse(200, {
           ok: true,
-          childId,
+          childId: canonicalId,
           cwd: ledger.cwd ?? '',
           checkpoints: Array.isArray(ledger.checkpoints) ? ledger.checkpoints : [],
           checkpointDiffs: (ledger.checkpointDiffs && typeof ledger.checkpointDiffs === 'object') ? ledger.checkpointDiffs : {},
@@ -7117,7 +7429,7 @@ export function apply(ctx, config = {}) {
           // Surface checkpoint capability so an empty snapshot list can be explained
           // (missing git) instead of looking like "this turn changed nothing".
           checkpointAvailable: Boolean(resolveGitBinary(ledger.cwd || '')),
-          checkpointDiagnostic: lastCheckpointDiagnostic() || ledger.checkpointDiagnostic || null,
+          checkpointDiagnostic: lastCheckpointDiagnostic(canonicalId) || ledger.checkpointDiagnostic || null,
           location: ledger.location === 'ad-hoc' ? 'ad-hoc' : 'project',
         })
       },
@@ -7128,22 +7440,36 @@ export function apply(ctx, config = {}) {
       requestBody: 'buffered',
       fetch: async (request) => {
         const body = await readJsonBody(request)
-        const childId = typeof body?.childId === 'string' ? body.childId.trim() : ''
+        const rawChildId = typeof body?.childId === 'string' ? body.childId.trim() : ''
         const targetTreeSha = typeof body?.treeSha === 'string' ? body.treeSha.trim() : ''
-        if (!childId || !targetTreeSha) return jsonResponse(200, { ok: false, error: 'childId 和 treeSha 不能为空' })
-        const ledger = lookupContinuationEntry(childId)
+        if (!rawChildId || !targetTreeSha) return jsonResponse(200, { ok: false, error: 'childId 和 treeSha 不能为空' })
+        const ledger = lookupContinuationEntry(rawChildId)
         if (!ledger) return jsonResponse(200, { ok: false, error: '未找到该 ACP 会话记录' })
-        if (activeRuns.has(childId)) {
+        const canonicalId = ledger.childId
+        if (activeRuns.has(canonicalId) || startingRuns.has(canonicalId)) {
           return jsonResponse(200, { ok: false, error: '该会话正在运行，请先停止或等待本轮结束再回滚' })
         }
         // T3 rule: reverting must coordinate workspace state with the provider conversation.
         // ACP agents cannot rewind their own conversation, so rolling the files back to an
         // older turn would leave the agent talking about code that no longer exists.
         const mode = typeof body?.mode === 'string' ? body.mode.trim() : ''
+        const requestedTurn = Number.isFinite(Number(body?.turn)) ? Number(body.turn) : null
+        const requestedStage = typeof body?.stage === 'string' ? body.stage.trim() : ''
         const checkpoints = Array.isArray(ledger.checkpoints) ? ledger.checkpoints : []
-        const snapshot = checkpoints.find(c => c.treeSha === targetTreeSha) || null
+        const shaMatches = checkpoints.filter(c => c.treeSha === targetTreeSha)
+        const snapshot = (
+          (requestedTurn !== null && requestedStage
+            ? shaMatches.find(c => Number(c.turn) === requestedTurn && c.stage === requestedStage)
+            : null)
+          || (requestedTurn !== null
+            ? shaMatches.find(c => Number(c.turn) === requestedTurn)
+            : null)
+          || [...shaMatches].reverse().find(c => c.stage === 'pre')
+          || shaMatches[shaMatches.length - 1]
+          || null
+        )
         if (!snapshot) {
-          return jsonResponse(200, { ok: false, error: '未找到该快照（可能已被清理，仅保留最近 16 条）' })
+          return jsonResponse(200, { ok: false, error: '未找到该快照（可能已被清理，仅保留最近 24 条）' })
         }
         const latestTurn = Math.max(
           0,
@@ -7165,22 +7491,36 @@ export function apply(ctx, config = {}) {
         const cwd = ledger.cwd || process.cwd()
         const includesUntracked = snapshot.includesUntracked !== false && snapshot.snapshotMode !== 'stash'
         try {
-          const result = restoreGitCheckpoint(cwd, childId, targetTreeSha, { includesUntracked })
-          // Discard the provider conversation so the next turn is rebuilt from the reverted
-          // history via ContextBridge instead of continuing on pre-rollback context.
+          // Hibernate any warm ACP child BEFORE modifying workspace files so it doesn't hold Windows locks.
           let discardedProviderSession = false
           if (hasProviderConversation && mode !== 'files-only') {
-            await hibernateWarmSession(childId, 'checkpoint-restore')
-            recordContinuationEntry(childId, {
+            await hibernateWarmSession(canonicalId, 'checkpoint-restore', { immediate: true })
+            discardedProviderSession = true
+          }
+          const result = await restoreGitCheckpointAsync(cwd, canonicalId, targetTreeSha, { includesUntracked })
+          if (discardedProviderSession) {
+            const sourceForCutoff = await readSourceSessionForHandoff(ctx, canonicalId)
+            let cutoffSeq = -1
+            const targetTurnNum = Number(snapshot.turn ?? 0)
+            for (let i = 0; i < sourceForCutoff.events.length; i += 1) {
+              const ev = sourceForCutoff.events[i]
+              const evTurn = Number(ev?.data?.turn ?? ev?.payload?.turn ?? 0)
+              const seq = typeof ev?.seq === 'number' ? ev.seq : i
+              if (evTurn > 0 && evTurn < targetTurnNum) {
+                if (seq > cutoffSeq) cutoffSeq = seq
+              }
+            }
+            recordContinuationEntry(canonicalId, {
               remoteSessionId: '',
               remoteSessions: {},
               generation: Number(ledger.generation ?? 1) + 1,
+              restoreCutoffSeq: cutoffSeq,
+              restoreNotice: `Workspace files were rolled back to the state before Turn ${targetTurnNum} (tree ${targetTreeSha.slice(0, 10)}). Edits from Turn ${targetTurnNum}..${latestTurn} have been reverted on disk.`,
             })
-            discardedProviderSession = true
           }
-          recordContinuationEntry(childId, {
+          recordContinuationEntry(canonicalId, {
             lastRestoreAt: Date.now(),
-            lastRestore: { targetTreeSha, mode: mode || 'coordinated', ...result },
+            lastRestore: { targetTreeSha, targetTurn: Number(snapshot.turn ?? 0), mode: mode || 'coordinated', ...result },
           })
           const untrackedNote = result.preservedUntracked
             ? '（该快照为仅跟踪文件模式，工作区未跟踪文件已保留未被清理）'
@@ -7447,8 +7787,8 @@ export async function runHostContractSmokeTest() {
   const scratch = mkdtempSync(join(tmpdir(), 'acp-hub-contract-'))
   try {
     const { writeFileSync, chmodSync } = await import('node:fs')
-    const binPath = join(scratch, 'dummy-mcp')
-    writeFileSync(binPath, '#!/bin/sh\nexit 0\n')
+    const binPath = join(scratch, process.platform === 'win32' ? 'dummy-mcp.cmd' : 'dummy-mcp')
+    writeFileSync(binPath, process.platform === 'win32' ? '@echo off\r\nexit /b 0\r\n' : '#!/bin/sh\nexit 0\n')
     chmodSync(binPath, 0o755)
     const patchFile = join(scratch, 'cordis.patch.yml')
     writeFileSync(patchFile, [
@@ -7773,7 +8113,8 @@ export async function runHostContractSmokeTest() {
       // The real branch, HEAD, and index must be untouched by checkpointing
       assert.equal(gitIn(['rev-parse', 'HEAD']), headBefore, 'HEAD must not move')
       assert.equal(gitIn(['rev-parse', '--abbrev-ref', 'HEAD']), branchBefore, 'branch must not change')
-      assert.equal(gitIn(['status', '--porcelain']).includes('?? '), false, 'checkpoint staging must not leave untracked entries in the real index')
+      assert.equal(gitIn(['diff', '--cached', '--name-only']), '', 'checkpoint staging must not stage entries into the real index')
+      assert.equal(gitIn(['status', '--porcelain']).includes('?? b.txt'), true, 'untracked file must remain untracked in the real index')
 
       // Restore the pre-turn tree and verify contents roll back + a backup ref exists
       const restored = restoreGitCheckpoint(repoDir, 'session-acp-cp-test', pre.treeSha, { includesUntracked: true })

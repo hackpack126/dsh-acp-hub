@@ -446,13 +446,13 @@ window.__ModuleLoader__.load({
     const draftTextBySession = new Map()
     const queuedPromptBySession = new Map()
 
-    function seedSessionInfoCache(childId, partial) {
+    function seedSessionInfoCache(childId, partial, { authoritative = false } = {}) {
       const id = String(childId || '').trim()
       if (!id || !partial || typeof partial !== 'object') return null
       const prev = sessionInfoCache.get(id) || {}
       const merged = { ...prev }
       for (const [k, v] of Object.entries(partial)) {
-        if (v !== undefined && v !== '') merged[k] = v
+        if (v !== undefined && (authoritative || v !== '')) merged[k] = v
       }
       merged.childId = id
       sessionInfoCache.delete(id)
@@ -483,6 +483,10 @@ window.__ModuleLoader__.load({
     const UNIFIED_CATALOG_TTL_MS = 90_000
     let unifiedCatalogCache = { engines: null, fetchedAt: 0, inflight: null }
 
+    function invalidateUnifiedCatalogCache() {
+      unifiedCatalogCache = { engines: null, fetchedAt: 0, inflight: null }
+    }
+
     async function fetchUnifiedCatalogCached(force = false) {
       if (typeof fetch !== 'function') return []
       const now = Date.now()
@@ -492,14 +496,19 @@ window.__ModuleLoader__.load({
       if (!force && unifiedCatalogCache.inflight) {
         return await unifiedCatalogCache.inflight
       }
-      const p = request(`${API_UNIFIED_CATALOG}${force ? '?refresh=1' : ''}`)
+      let p
+      p = request(`${API_UNIFIED_CATALOG}${force ? '?refresh=1' : ''}`)
         .then((res) => {
           const list = Array.isArray(res?.engines) ? res.engines : []
-          unifiedCatalogCache = { engines: list, fetchedAt: Date.now(), inflight: null }
+          if (unifiedCatalogCache.inflight === p) {
+            unifiedCatalogCache = { engines: list, fetchedAt: Date.now(), inflight: null }
+          }
           return list
         })
         .catch(() => {
-          unifiedCatalogCache.inflight = null
+          if (unifiedCatalogCache.inflight === p) {
+            unifiedCatalogCache.inflight = null
+          }
           return Array.isArray(unifiedCatalogCache.engines) ? unifiedCatalogCache.engines : []
         })
       unifiedCatalogCache.inflight = p
@@ -510,10 +519,12 @@ window.__ModuleLoader__.load({
       const sessions = new Map()
       const listeners = new Set()
       let connected = false
+      let hydrated = false
       let running = false
       let abortCtrl = null
       let reconnectTimer = null
       let retryMs = 1500
+      const SSE_WATCHDOG_MS = 65_000
 
       const notify = () => {
         for (const fn of Array.from(listeners)) {
@@ -524,7 +535,7 @@ window.__ModuleLoader__.load({
       const applySession = (sess) => {
         if (!sess || !sess.childId) return
         sessions.set(sess.childId, sess)
-        seedSessionInfoCache(sess.childId, sess)
+        seedSessionInfoCache(sess.childId, sess, { authoritative: true })
       }
 
       const handleSseBlock = (block) => {
@@ -539,15 +550,20 @@ window.__ModuleLoader__.load({
         let payload
         try { payload = JSON.parse(dataLines.join('\n')) } catch { return }
         if (eventName === 'snapshot' && Array.isArray(payload?.sessions)) {
+          hydrated = true
           sessions.clear()
           for (const s of payload.sessions) applySession(s)
           notify()
         } else if (eventName === 'session' && payload?.session) {
+          hydrated = true
           applySession(payload.session)
           notify()
         } else if (eventName === 'session-deleted' && payload?.childId) {
+          hydrated = true
           sessions.delete(payload.childId)
           sessionInfoCache.delete(payload.childId)
+          draftTextBySession.delete(payload.childId)
+          queuedPromptBySession.delete(payload.childId)
           notify()
         }
       }
@@ -569,6 +585,17 @@ window.__ModuleLoader__.load({
         }
         const ctrl = new AbortController()
         abortCtrl = ctrl
+        let reader = null
+        let watchdog = null
+        const armWatchdog = () => {
+          if (watchdog) clearTimeout(watchdog)
+          watchdog = setTimeout(() => {
+            watchdog = null
+            if (abortCtrl === ctrl) {
+              try { ctrl.abort() } catch {}
+            }
+          }, SSE_WATCHDOG_MS)
+        }
         try {
           const resp = await fetch(API_EVENTS, {
             credentials: 'same-origin',
@@ -584,13 +611,15 @@ window.__ModuleLoader__.load({
           connected = true
           retryMs = 1500
           notify()
-          const reader = resp.body.getReader()
+          reader = resp.body.getReader()
           const decoder = new TextDecoder()
           let buf = ''
+          armWatchdog()
           while (running && !ctrl.signal.aborted) {
             const { value, done } = await reader.read()
             if (done) break
-            buf += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n')
+            armWatchdog()
+            buf = (buf + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n')
             let sepIdx
             while ((sepIdx = buf.indexOf('\n\n')) !== -1) {
               const block = buf.slice(0, sepIdx).trim()
@@ -598,7 +627,16 @@ window.__ModuleLoader__.load({
               if (block) handleSseBlock(block)
             }
           }
-        } catch {}
+        } catch {} finally {
+          if (watchdog) {
+            clearTimeout(watchdog)
+            watchdog = null
+          }
+          if (reader) {
+            try { void reader.cancel().catch(() => {}) } catch {}
+            try { reader.releaseLock() } catch {}
+          }
+        }
         if (abortCtrl === ctrl) {
           connected = false
           notify()
@@ -638,16 +676,21 @@ window.__ModuleLoader__.load({
           return () => listeners.delete(fn)
         },
         isConnected() { return connected },
+        isHydrated() { return hydrated },
         getSession(childId) { return childId ? (sessions.get(childId) || null) : null },
         getAllSessions() {
           return Array.from(sessions.values())
             .sort((a, b) => (Number(Boolean(b.running)) - Number(Boolean(a.running))) || (Number(b.updatedAt || 0) - Number(a.updatedAt || 0)))
         },
         upsert(sess) {
+          hydrated = true
           applySession(sess)
           notify()
         },
         remove(childId) {
+          draftTextBySession.delete(childId)
+          queuedPromptBySession.delete(childId)
+          sessionInfoCache.delete(childId)
           if (sessions.delete(childId)) notify()
         },
       }
@@ -1145,16 +1188,26 @@ window.__ModuleLoader__.load({
         }
       }, [compact, cascadeGroups, effectiveActiveGroup, computeSubmenuPosition])
 
+      const activeGroupRef = React.useRef(effectiveActiveGroup)
+      activeGroupRef.current = effectiveActiveGroup
+
+      React.useEffect(() => {
+        if (!open || typeof window === 'undefined') return undefined
+        const timer = setTimeout(() => {
+          searchInputRef.current?.focus?.()
+        }, 15)
+        return () => clearTimeout(timer)
+      }, [open])
+
+      React.useEffect(() => {
+        if (!open || !cascadeGroups || !effectiveActiveGroup) return
+        computeSubmenuPosition(effectiveActiveGroup, null)
+      }, [open, cascadeGroups, effectiveActiveGroup, computeSubmenuPosition])
+
       React.useEffect(() => {
         if (!open) return undefined
         updatePosition()
         if (typeof window === 'undefined') return undefined
-        const timer = setTimeout(() => {
-          searchInputRef.current?.focus?.()
-          if (cascadeGroups && effectiveActiveGroup) {
-            computeSubmenuPosition(effectiveActiveGroup, null)
-          }
-        }, 15)
         const onPointerDown = (e) => {
           const t = e.target
           if (
@@ -1168,6 +1221,7 @@ window.__ModuleLoader__.load({
         }
         const onKeyDown = (e) => {
           if (e.key === 'Escape') {
+            e.preventDefault()
             e.stopPropagation()
             setOpen(false)
             triggerRef.current?.focus?.()
@@ -1181,19 +1235,21 @@ window.__ModuleLoader__.load({
             return
           }
           updatePosition()
+          if (cascadeGroups && activeGroupRef.current) {
+            computeSubmenuPosition(activeGroupRef.current, null)
+          }
         }
         window.addEventListener('mousedown', onPointerDown, true)
         window.addEventListener('keydown', onKeyDown, true)
         window.addEventListener('resize', onScrollOrResize)
         window.addEventListener('scroll', onScrollOrResize, true)
         return () => {
-          clearTimeout(timer)
           window.removeEventListener('mousedown', onPointerDown, true)
           window.removeEventListener('keydown', onKeyDown, true)
           window.removeEventListener('resize', onScrollOrResize)
           window.removeEventListener('scroll', onScrollOrResize, true)
         }
-      }, [open, updatePosition, cascadeGroups, effectiveActiveGroup, computeSubmenuPosition])
+      }, [open, updatePosition, cascadeGroups, computeSubmenuPosition])
 
       if (allowCustom && customMode) {
         return h('div', { className: 'acpSelCustomBox' },
@@ -1852,7 +1908,11 @@ window.__ModuleLoader__.load({
         update()
         const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(update) : null
         const onKeyDown = (e) => {
-          if (e.key === 'Escape') setOpen(false)
+          if (e.key === 'Escape') {
+            e.preventDefault()
+            e.stopPropagation()
+            setOpen(false)
+          }
         }
         const onOutside = (e) => {
           const t = e.target
@@ -2200,6 +2260,12 @@ window.__ModuleLoader__.load({
         } catch {}
       }
 
+      componentDidUpdate(prevProps) {
+        if (this.state.err && prevProps?.childId !== this.props?.childId) {
+          this.setState({ err: null })
+        }
+      }
+
       render() {
         if (this.state.err) {
           return h('div', { className: 'acpInRoot' },
@@ -2211,8 +2277,9 @@ window.__ModuleLoader__.load({
     }
 
     function AcpSubagentComposerBoundary(props) {
-      return h(ComposerBoundary, { childId: props?.matched?.sessionId || '' },
-        h(AcpSubagentComposer, props))
+      const cid = props?.matched?.sessionId || ''
+      return h(ComposerBoundary, { key: cid, childId: cid },
+        h(AcpSubagentComposer, { key: cid, ...props }))
     }
 
     function AcpSubagentComposer({ matched, useProjection, useChat, initialInfo = null }) {
@@ -2229,8 +2296,11 @@ window.__ModuleLoader__.load({
       const [info, setInfo] = React.useState(readInitialInfo)
       const [prevHostRunning, setPrevHostRunning] = React.useState(hostRunning)
       const prevChildIdRef = React.useRef(childId)
+      const childIdRef = React.useRef(childId)
+      childIdRef.current = childId
       const [stopping, setStopping] = React.useState(false)
       const [sending, setSending] = React.useState(false)
+      const [resolvingPerm, setResolvingPerm] = React.useState(false)
       const [promptText, setPromptTextState] = React.useState(() => (childId ? (draftTextBySession.get(childId) || '') : ''))
       const [queuedPrompt, setQueuedPromptState] = React.useState(() => (childId ? (queuedPromptBySession.get(childId) || '') : ''))
       const [notifyParent, setNotifyParent] = React.useState(false)
@@ -2272,6 +2342,10 @@ window.__ModuleLoader__.load({
           setInfo(readInitialInfo())
           setPromptTextState(childId ? (draftTextBySession.get(childId) || '') : '')
           setQueuedPromptState(childId ? (queuedPromptBySession.get(childId) || '') : '')
+          setStopping(false)
+          setSending(false)
+          setResolvingPerm(false)
+          setNotifyParent(false)
           setErr('')
         }
       }, [childId, initialInfo, hostRunning])
@@ -2291,14 +2365,17 @@ window.__ModuleLoader__.load({
 
       const refreshInfo = React.useCallback(async () => {
         if (!childId || typeof fetch !== 'function') return
+        const reqChildId = childId
         try {
-          const res = await request(`${API_SESSION}?childId=${encodeURIComponent(childId)}`)
+          const res = await request(`${API_SESSION}?childId=${encodeURIComponent(reqChildId)}`)
           const next = res.session || null
           if (next) {
-            seedSessionInfoCache(childId, next)
+            seedSessionInfoCache(reqChildId, next, { authoritative: true })
             hubLiveStore.upsert(next)
           }
-          setInfo(next)
+          if (childIdRef.current === reqChildId) {
+            setInfo(next)
+          }
         } catch {}
       }, [childId])
 
@@ -2329,13 +2406,16 @@ window.__ModuleLoader__.load({
         const key = `${childId}:${info?.round ?? 0}:${status}`
         if (ackedRef.current === key) return
         ackedRef.current = key
+        const reqChildId = childId
         void request(API_ACK_SESSION, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ childId }),
+          body: JSON.stringify({ childId: reqChildId }),
         }).then(() => {
-          seedSessionInfoCache(childId, { status: 'idle' })
-          setInfo(cur => (cur ? { ...cur, status: 'idle' } : cur))
+          seedSessionInfoCache(reqChildId, { status: 'idle' })
+          if (childIdRef.current === reqChildId) {
+            setInfo(cur => (cur && cur.childId === reqChildId ? { ...cur, status: 'idle' } : cur))
+          }
         }).catch(() => {})
       }, [childId, info?.status, info?.round])
 
@@ -2371,6 +2451,9 @@ window.__ModuleLoader__.load({
         if (!isRunning || typeof window === 'undefined') return undefined
         const onKeyDown = (e) => {
           if (e.key === 'Escape' && !e.defaultPrevented) {
+            const hasOpenDialog = typeof document !== 'undefined'
+              && Boolean(document.querySelector?.('[role="dialog"], [role="alertdialog"]'))
+            if (hasOpenDialog) return
             e.preventDefault()
             void handleStop()
           }
@@ -2434,7 +2517,10 @@ window.__ModuleLoader__.load({
         void request(`${API_CATALOG}?id=${encodeURIComponent(agentId)}`)
           .then((res) => {
             if (!alive) return
-            setFallbackModels(Array.isArray(res?.models) ? res.models : [])
+            const list = Array.isArray(res?.catalog?.models)
+              ? res.catalog.models
+              : (Array.isArray(res?.models) ? res.models : [])
+            setFallbackModels(list)
           })
           .catch(() => {})
         return () => { alive = false }
@@ -2586,17 +2672,18 @@ window.__ModuleLoader__.load({
         await dispatchPrompt(clean)
       }
 
-      // Auto-dispatch queued prompt as soon as the active turn settles cleanly.
-      const prevRunningForQueueRef = React.useRef(isRunning)
+      // Auto-dispatch queued prompt as soon as the active turn settles cleanly
+      // (strictly for the SAME childId so switching sessions never leaks queued prompts across sessions).
+      const prevRunningForQueueRef = React.useRef({ childId, running: isRunning })
       React.useEffect(() => {
-        const wasRunning = prevRunningForQueueRef.current
-        prevRunningForQueueRef.current = isRunning
-        if (wasRunning && !isRunning && !sending && queuedPrompt.trim()) {
+        const prev = prevRunningForQueueRef.current
+        prevRunningForQueueRef.current = { childId, running: isRunning }
+        if (prev.childId === childId && prev.running && !isRunning && !sending && queuedPrompt.trim()) {
           const nextToSend = queuedPrompt.trim()
           setQueuedPrompt('')
           void dispatchPrompt(nextToSend)
         }
-      }, [isRunning, sending, queuedPrompt, setQueuedPrompt, dispatchPrompt])
+      }, [childId, isRunning, sending, queuedPrompt, setQueuedPrompt, dispatchPrompt])
 
       // Derived labels must be declared before anything that interpolates them
       // (`placeholderText` below). Only `isReadOnly` has to stay *after* the hooks.
@@ -2636,7 +2723,7 @@ window.__ModuleLoader__.load({
       // NOTE: every Hook below must stay ABOVE the `if (isReadOnly)` early return,
       // otherwise switching between read-only and resumable sessions violates the
       // Rules of Hooks and React throws "Rendered fewer hooks than expected".
-      const handleRestoreCheckpoint = React.useCallback(async (treeSha, mode = '') => {
+      const handleRestoreCheckpoint = React.useCallback(async (treeSha, mode = '', meta = null) => {
         if (!childId || !treeSha || restoringCheckpoint) return
         setRestoringCheckpoint(true)
         setErr('')
@@ -2644,7 +2731,13 @@ window.__ModuleLoader__.load({
           await request(API_RESTORE_CHECKPOINT, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ childId, treeSha, ...(mode ? { mode } : {}) }),
+            body: JSON.stringify({
+              childId,
+              treeSha,
+              ...(mode ? { mode } : {}),
+              ...(meta?.turn !== undefined ? { turn: meta.turn } : {}),
+              ...(meta?.stage ? { stage: meta.stage } : {}),
+            }),
           })
           setPendingRestore(null)
           setCkOpen(false)
@@ -2653,6 +2746,8 @@ window.__ModuleLoader__.load({
           if (restoreErr?.body?.needsConfirm || restoreErr?.body?.needsFilesOnlyConfirm) {
             setPendingRestore({
               treeSha,
+              turn: meta?.turn,
+              stage: meta?.stage,
               message: String(restoreErr?.message ?? '该快照早于当前轮次，请确认回滚方式。'),
               targetTurn: restoreErr.body?.targetTurn,
               latestTurn: restoreErr.body?.latestTurn,
@@ -2665,30 +2760,52 @@ window.__ModuleLoader__.load({
         }
       }, [childId, restoringCheckpoint, refreshInfo])
 
-      const handleResolvePermission = React.useCallback(async (decision, optionId = '') => {
-        if (!childId) return
+      const handleResolvePermission = React.useCallback(async (decision, optionId = '', { rejectAll = false } = {}) => {
+        if (!childId || resolvingPerm) return
+        setResolvingPerm(true)
         setErr('')
         try {
           await request(API_RESOLVE_PERMISSION, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ childId, decision, optionId }),
+            body: JSON.stringify({
+              childId,
+              decision,
+              optionId,
+              requestId: pendingPerm?.requestId || '',
+              ...(rejectAll ? { rejectAll: true } : {}),
+            }),
           })
           await refreshInfo()
         } catch (permErr) {
           setErr(String(permErr?.message ?? permErr))
+        } finally {
+          setResolvingPerm(false)
         }
-      }, [childId, refreshInfo])
+      }, [childId, resolvingPerm, pendingPerm?.requestId, refreshInfo])
 
       React.useEffect(() => {
-        if (!ckOpen || !childId) return
-        void request(`${API_CHECKPOINTS}?childId=${encodeURIComponent(childId)}`)
+        setCkOpen(false)
+        setPendingRestore(null)
+        setCkList([])
+        setCkDiff(null)
+        setCkDiag(null)
+        setFallbackModels([])
+      }, [childId])
+
+      React.useEffect(() => {
+        if (!ckOpen || !childId) return undefined
+        let alive = true
+        const reqChildId = childId
+        void request(`${API_CHECKPOINTS}?childId=${encodeURIComponent(reqChildId)}`)
           .then((res) => {
+            if (!alive || childIdRef.current !== reqChildId) return
             setCkList(Array.isArray(res.checkpoints) ? res.checkpoints : [])
             setCkDiff(res.lastCheckpointDiff || null)
             setCkDiag(res.checkpointDiagnostic || (res.checkpointAvailable === false ? { reason: 'git-not-found' } : null))
           })
           .catch(() => {})
+        return () => { alive = false }
       }, [ckOpen, childId, info?.round])
 
       const isReadOnly = !isRunning && Boolean(info) && (info.allowResume === false || !info.canResume)
@@ -2772,7 +2889,7 @@ window.__ModuleLoader__.load({
                     type: 'button',
                     className: 'acpInPermBtn',
                     disabled: restoringCheckpoint || isRunning,
-                    onClick: () => void handleRestoreCheckpoint(c.treeSha),
+                    onClick: () => void handleRestoreCheckpoint(c.treeSha, '', { turn: c.turn, stage: c.stage }),
                   }, restoringCheckpoint ? '回滚中…' : '回滚到此')))
           )
           : null,
@@ -2787,13 +2904,15 @@ window.__ModuleLoader__.load({
               pendingPerm.options.map(opt => h('button', {
                 key: opt.optionId || opt.kind,
                 type: 'button',
+                disabled: resolvingPerm,
                 className: 'acpInPermBtn' + (/^allow/.test(opt.kind) ? ' acpInPermBtnAllow' : (/^reject/.test(opt.kind) ? ' acpInPermBtnReject' : '')),
                 onClick: () => void handleResolvePermission('', opt.optionId),
               }, opt.name || opt.kind || opt.optionId)),
               h('button', {
                 type: 'button',
+                disabled: resolvingPerm,
                 className: 'acpInPermBtn',
-                onClick: () => void handleResolvePermission('reject'),
+                onClick: () => void handleResolvePermission('reject', '', { rejectAll: true }),
               }, '全部拒绝'),
               h('span', { className: 'acpHubHint', style: { alignSelf: 'center' } }, '5 分钟未响应将自动按拒绝处理')))
           : null,
@@ -2920,14 +3039,16 @@ window.__ModuleLoader__.load({
               : (modelSummary
                 ? h('span', { className: 'acpInModelCap', title: info?.model || modelSummary }, modelSummary)
                 : null),
-            checkpointCount > 0
+            (checkpointCount > 0 || round > 0 || Boolean(info?.checkpointDiagnostic))
               ? h('button', {
                 type: 'button',
                 className: 'acpInChip',
                 disabled: isRunning || restoringCheckpoint,
-                title: '查看本轮文件改动快照并一键回滚（隐藏 Git Ref，不污染分支）',
+                title: checkpointCount > 0
+                  ? '查看本轮文件改动快照并一键回滚（隐藏 Git Ref，不污染分支）'
+                  : '查看工作区快照状态与诊断信息',
                 onClick: () => setCkOpen(v => !v),
-              }, restoringCheckpoint ? '回滚中…' : `快照 ${checkpointCount}`)
+              }, restoringCheckpoint ? '回滚中…' : (checkpointCount > 0 ? `快照 ${checkpointCount}` : '快照 0'))
               : null,
             info?.warm && !isRunning
               ? h('button', {
@@ -3047,7 +3168,12 @@ window.__ModuleLoader__.load({
           await request(API_RESOLVE_PERMISSION, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ childId, decision, optionId }),
+            body: JSON.stringify({
+              childId,
+              decision,
+              optionId,
+              requestId: pendingPerm?.requestId || '',
+            }),
           })
         } catch {} finally {
           setResolvingPerm(false)
@@ -3129,16 +3255,16 @@ window.__ModuleLoader__.load({
               h('span', { className: 'acpAgentStatus' + (running ? ' running' : '') },
                 running && !pendingPerm ? h('span', { className: 'acpAgentPulse', 'aria-hidden': 'true' }) : null,
                 activity),
-              duration ? h('span', { className: 'acpAgentDuration' }, `累计 ${duration}`) : null),
-            running && childId
-              ? h('button', {
-                type: 'button',
-                className: 'acpAgentStopBtn',
-                disabled: stopping,
-                onClick: onStop,
-                title: '中止该 ACP 子进程',
-              }, stopping ? '停止中' : '停止')
-              : null))),
+              duration ? h('span', { className: 'acpAgentDuration' }, `累计 ${duration}`) : null))),
+          running && childId
+            ? h('button', {
+              type: 'button',
+              className: 'acpAgentStopBtn',
+              disabled: stopping,
+              onClick: onStop,
+              title: '中止该 ACP 子进程',
+            }, stopping ? '停止中' : '停止')
+            : null),
         pendingPerm
           ? h('div', { className: 'acpAgentPermStrip', role: 'alertdialog', 'aria-label': 'ACP 子任务待审批' },
             h('span', { style: { minWidth: 0, flex: 1 } },
@@ -3842,9 +3968,7 @@ window.__ModuleLoader__.load({
           setRowModels(prev => ({ ...prev, [agentId]: normalized }))
           setRowReasoning(prev => ({ ...prev, [agentId]: normalizedReasoning }))
         } catch {
-          rowModelsRef.current[agentId] = []
-          setRowModels(prev => ({ ...prev, [agentId]: [] }))
-          setRowReasoning(prev => ({ ...prev, [agentId]: [] }))
+          // Do not permanently cache empty models on transient failure so retries work.
         }
       }, [])
 
@@ -3904,8 +4028,11 @@ window.__ModuleLoader__.load({
 
       const liveSessions = useHubLiveSessions()
       React.useEffect(() => {
-        if (liveSessions.length > 0) {
-          setRecentSessions(liveSessions.slice(0, 16))
+        if (hubLiveStore.isHydrated() || liveSessions.length > 0) {
+          const nextRecent = liveSessions.slice(0, 16)
+          setRecentSessions(nextRecent)
+          setActiveRuns(liveSessions.filter(s => Boolean(s.running)))
+          setFollowupTarget(cur => (cur && !liveSessions.some(s => s.childId === cur) ? '' : cur))
         }
       }, [liveSessions])
 
@@ -3954,21 +4081,27 @@ window.__ModuleLoader__.load({
         setNote('')
       }
 
+      const modelChangeSeqRef = React.useRef(0)
       const handleModelChange = async (nextModel) => {
         if (!selectedAgent) return
-        const currentCat = catalogs[selectedAgent.id]
+        const targetAgentId = selectedAgent.id
+        const reqSeq = ++modelChangeSeqRef.current
+        const currentCat = catalogs[targetAgentId]
         const preCheck = resolveReasoningForModel(currentCat, nextModel)
         const modelEntry = (currentCat?.models || []).find(m => m.value === nextModel)
         let activeCat = currentCat
 
         if (nextModel && currentCat && !Array.isArray(modelEntry?.effortOptions)) {
-          const probed = await loadCatalog(selectedAgent.id, false, nextModel)
+          const probed = await loadCatalog(targetAgentId, false, nextModel)
           if (probed) activeCat = probed
         }
+        if (modelChangeSeqRef.current !== reqSeq) return
 
         const linked = resolveReasoningForModel(activeCat, nextModel)
+        let applied = false
         setDraft((cur) => {
-          if (!cur) return cur
+          if (!cur || cur.id !== targetAgentId) return cur
+          applied = true
           let nextReasoning = cur.reasoning || ''
           if (linked.explicitlyUnsupported) {
             nextReasoning = ''
@@ -3982,8 +4115,10 @@ window.__ModuleLoader__.load({
             reasoningConfigId: activeCat?.reasoningConfigId || cur.reasoningConfigId || '',
           }
         })
-        setDirty(true)
-        setNote(preCheck.options.length > 0 || activeCat ? '已根据所选模型同步原始推理档位。' : '')
+        if (applied) {
+          setDirty(true)
+          setNote(preCheck.options.length > 0 || activeCat ? '已根据所选模型同步原始推理档位。' : '')
+        }
       }
 
       const handleModeChange = (nextMode, modeSource, modeConfigId) => {
@@ -4030,6 +4165,7 @@ window.__ModuleLoader__.load({
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ id: agentId, enabled }),
           })
+          invalidateUnifiedCatalogCache()
           setAgents(cur => (cur || []).map(a => (a.id === agentId ? { ...a, enabled } : a)))
           if (res.promptBudget) setPromptBudget(res.promptBudget)
           if (draft && draft.id === agentId) setDraft(cur => ({ ...cur, enabled }))
@@ -4088,6 +4224,7 @@ window.__ModuleLoader__.load({
               }
               : cur))
           }
+          invalidateUnifiedCatalogCache()
           setDirty(false)
           setNote('配置已保存并即时生效。')
           await loadAll(draft.id)
@@ -4120,6 +4257,7 @@ window.__ModuleLoader__.load({
               },
             }),
           })
+          invalidateUnifiedCatalogCache()
           ensureToolViewRegistered(preset.id)
           setAddingMode(false)
           await loadAll(preset.id)
@@ -4140,6 +4278,7 @@ window.__ModuleLoader__.load({
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ agent: agentPayload }),
           })
+          invalidateUnifiedCatalogCache()
           ensureToolViewRegistered(agentPayload.id)
           setAddingMode(false)
           await loadAll(agentPayload.id)
@@ -4195,7 +4334,7 @@ window.__ModuleLoader__.load({
               agentId: draftAgent.id,
               model: draftModelValue,
               reasoning: draftReasoningValue,
-              cwd: draft?.cwd || draftAgent.cwd || '',
+              cwd: (draft?.id === draftAgent.id ? draft.cwd : '') || draftAgent.cwd || '',
               location: newSessionLocation,
             }),
           })
@@ -4252,6 +4391,7 @@ window.__ModuleLoader__.load({
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ id: selectedAgent.id }),
           })
+          invalidateUnifiedCatalogCache()
           setConfirmDelete(false)
           await loadAll('')
         } catch (err) {
@@ -4458,31 +4598,39 @@ window.__ModuleLoader__.load({
                     },
                   }, '停止')
                   : null,
-                h('select', {
-                  className: 'acpHubRowSelect',
-                  title: '切换该会话的模型（下一轮生效）',
-                  value: sess.model || '',
-                  onFocus: () => void ensureRowModels(sess.agentId),
-                  onChange: async (e) => {
-                    const nextModel = e.target.value
-                    try {
-                      const res = await request(API_SET_SESSION_ROUTE, {
-                        method: 'POST',
-                        headers: { 'content-type': 'application/json' },
-                        body: JSON.stringify({ childId: sess.childId, agentId: sess.agentId, model: nextModel }),
-                      })
-                      if (!res?.ok) setError(String(res?.error || '切换失败'))
-                    } catch (routeErr) {
-                      setError(String(routeErr?.message ?? routeErr))
-                    }
-                    void loadAll()
+                (() => {
+                  const effectiveRowModel = sess.pendingSwitch ? (sess.pendingSwitch.model ?? '') : (sess.model ?? '')
+                  const loadedRowModels = rowModels[sess.agentId] || []
+                  const hasPinnedInList = !effectiveRowModel || loadedRowModels.some(m => (m.value || m.name) === effectiveRowModel)
+                  return h('select', {
+                    className: 'acpHubRowSelect',
+                    title: '切换该会话的模型（下一轮生效）',
+                    value: effectiveRowModel,
+                    onFocus: () => void ensureRowModels(sess.agentId),
+                    onChange: async (e) => {
+                      const nextModel = e.target.value
+                      try {
+                        const res = await request(API_SET_SESSION_ROUTE, {
+                          method: 'POST',
+                          headers: { 'content-type': 'application/json' },
+                          body: JSON.stringify({ childId: sess.childId, agentId: sess.agentId, model: nextModel }),
+                        })
+                        if (!res?.ok) setError(String(res?.error || '切换失败'))
+                      } catch (routeErr) {
+                        setError(String(routeErr?.message ?? routeErr))
+                      }
+                      void loadAll()
+                    },
                   },
-                },
-                h('option', { value: '' }, '默认模型'),
-                (rowModels[sess.agentId] || []).map(m => h('option', {
-                  key: m.value || m.name,
-                  value: m.value || m.name,
-                }, shortModelName(m.name || m.value)))),
+                  h('option', { value: '' }, '默认模型'),
+                  !hasPinnedInList
+                    ? h('option', { key: `pinned:${effectiveRowModel}`, value: effectiveRowModel }, shortModelName(effectiveRowModel))
+                    : null,
+                  loadedRowModels.map(m => h('option', {
+                    key: m.value || m.name,
+                    value: m.value || m.name,
+                  }, shortModelName(m.name || m.value))))
+                })(),
                 h('button', {
                   type: 'button',
                   className: pendingDeleteId === sess.childId
@@ -4568,6 +4716,10 @@ window.__ModuleLoader__.load({
 
         /* Right Detail Inspector */
         h('div', { className: 'acpHubMain' },
+          (addingMode || !selectedAgent || !draft) && error
+            ? h('div', { style: { padding: '12px 20px 0' } },
+              h('div', { className: 'acpHubAlertErr', role: 'alert', style: { marginBottom: 0 } }, error))
+            : null,
           addingMode || (agents !== null && agents.length === 0)
             ? h(AddAgentView, {
               presets,
@@ -5118,18 +5270,26 @@ window.__ModuleLoader__.load({
       const popRef = React.useRef(null)
 
       React.useEffect(() => {
+        setOpen(false)
+        setHandoffPrompt('')
+        setTargetModel('')
+        setErr('')
+      }, [sid])
+
+      React.useEffect(() => {
         if (!open || isAcp) return undefined
         let alive = true
         void fetchUnifiedCatalogCached(false).then((list) => {
           if (!alive) return
           setEngines(list)
-          if (!targetAgent && list.length > 0) {
+          setTargetAgent((prev) => {
+            if (prev) return prev
             const preferred = list.find(e => e.agentId === 'antigravity' && e.ready) || list.find(e => e.ready) || list[0]
-            if (preferred) setTargetAgent(preferred.agentId)
-          }
+            return preferred ? preferred.agentId : ''
+          })
         })
         return () => { alive = false }
-      }, [open, isAcp, targetAgent])
+      }, [open, isAcp])
 
       React.useEffect(() => {
         if (!open || typeof window === 'undefined') return undefined
@@ -5455,6 +5615,12 @@ window.__ModuleLoader__.load({
       const [err, setErr] = React.useState('')
       const [note, setNote] = React.useState('')
 
+      React.useEffect(() => {
+        setPendingRestore(null)
+        setErr('')
+        setNote('')
+      }, [sid])
+
       const openSession = (targetId, parentId = '', standalone = true) => {
         try {
           const workspace = runtimeCtx?.get?.('uiWorkspace')
@@ -5467,7 +5633,7 @@ window.__ModuleLoader__.load({
         } catch {}
       }
 
-      const handleRestore = async (childId, treeSha, mode = '') => {
+      const handleRestore = async (childId, treeSha, mode = '', meta = null) => {
         if (!childId || !treeSha || restoring) return
         setRestoring(true)
         setErr('')
@@ -5476,7 +5642,13 @@ window.__ModuleLoader__.load({
           const res = await request(API_RESTORE_CHECKPOINT, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ childId, treeSha, ...(mode ? { mode } : {}) }),
+            body: JSON.stringify({
+              childId,
+              treeSha,
+              ...(mode ? { mode } : {}),
+              ...(meta?.turn !== undefined ? { turn: meta.turn } : {}),
+              ...(meta?.stage ? { stage: meta.stage } : {}),
+            }),
           })
           setPendingRestore(null)
           setNote(String(res?.note || '快照回滚成功'))
@@ -5485,6 +5657,8 @@ window.__ModuleLoader__.load({
             setPendingRestore({
               childId,
               treeSha,
+              turn: meta?.turn,
+              stage: meta?.stage,
               message: String(restoreErr?.message ?? '该快照早于当前轮次，请选择回滚方式。'),
             })
           } else {
@@ -5500,12 +5674,17 @@ window.__ModuleLoader__.load({
         setErr('')
         setNote('')
         try {
-          await request(endpoint, {
+          const res = await request(endpoint, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify(payload),
           })
-          if (okMsg) setNote(okMsg)
+          if (typeof okMsg === 'function') {
+            const computed = okMsg(res)
+            if (computed) setNote(computed)
+          } else if (okMsg) {
+            setNote(okMsg)
+          }
         } catch (actErr) {
           setErr(String(actErr?.message ?? actErr))
         } finally {
@@ -5575,13 +5754,21 @@ window.__ModuleLoader__.load({
                   type: 'button',
                   className: 'acpInPermBtn acpInPermBtnAllow',
                   disabled: busyId === sid,
-                  onClick: () => void handleAction(sid, API_RESOLVE_PERMISSION, { childId: sid, decision: 'allow' }, '已允许'),
+                  onClick: () => void handleAction(sid, API_RESOLVE_PERMISSION, {
+                    childId: sid,
+                    decision: 'allow',
+                    requestId: live.pendingPermission.requestId || '',
+                  }, '已允许'),
                 }, '允许'),
                 h('button', {
                   type: 'button',
                   className: 'acpInPermBtn acpInPermBtnReject',
                   disabled: busyId === sid,
-                  onClick: () => void handleAction(sid, API_RESOLVE_PERMISSION, { childId: sid, decision: 'reject' }, '已拒绝'),
+                  onClick: () => void handleAction(sid, API_RESOLVE_PERMISSION, {
+                    childId: sid,
+                    decision: 'reject',
+                    requestId: live.pendingPermission.requestId || '',
+                  }, '已拒绝'),
                 }, '拒绝')))
             : null,
           h('div', { className: 'acpRightCard' },
@@ -5596,13 +5783,19 @@ window.__ModuleLoader__.load({
                     type: 'button',
                     className: 'acpInPermBtn acpInPermBtnAllow',
                     disabled: restoring,
-                    onClick: () => void handleRestore(pendingRestore.childId, pendingRestore.treeSha, 'reset-session'),
+                    onClick: () => void handleRestore(pendingRestore.childId, pendingRestore.treeSha, 'reset-session', {
+                      turn: pendingRestore.turn,
+                      stage: pendingRestore.stage,
+                    }),
                   }, restoring ? '回滚中…' : '回滚并重建上下文（推荐）'),
                   h('button', {
                     type: 'button',
                     className: 'acpInPermBtn',
                     disabled: restoring,
-                    onClick: () => void handleRestore(pendingRestore.childId, pendingRestore.treeSha, 'files-only'),
+                    onClick: () => void handleRestore(pendingRestore.childId, pendingRestore.treeSha, 'files-only', {
+                      turn: pendingRestore.turn,
+                      stage: pendingRestore.stage,
+                    }),
                   }, '仅回滚文件'),
                   h('button', {
                     type: 'button',
@@ -5611,7 +5804,10 @@ window.__ModuleLoader__.load({
                   }, '取消')))
               : null,
             preCheckpoints.length === 0
-              ? h('div', { className: 'acpHubHint' }, '暂无快照记录（非 Git 仓库或尚未完成首轮）。')
+              ? h('div', { className: 'acpHubHint' },
+                live?.checkpointDiagnostic?.reason
+                  ? `暂无快照（诊断：${live.checkpointDiagnostic.reason}${live.checkpointDiagnostic.error ? ` · ${String(live.checkpointDiagnostic.error).slice(0, 120)}` : ''}）。`
+                  : '暂无快照记录（非 Git 仓库或尚未完成首轮）。')
               : preCheckpoints.map((ck) => {
                 const diff = diffsMap[String(ck.turn)] || (live?.lastCheckpointDiff?.turn === ck.turn ? live.lastCheckpointDiff : null)
                 return h('div', { key: `${ck.turn}:${ck.treeSha}`, className: 'acpRightRow', style: { flexDirection: 'column', alignItems: 'stretch', gap: '4px' } },
@@ -5627,7 +5823,7 @@ window.__ModuleLoader__.load({
                       type: 'button',
                       className: 'acpInPermBtn',
                       disabled: restoring || live?.running,
-                      onClick: () => void handleRestore(sid, ck.treeSha),
+                      onClick: () => void handleRestore(sid, ck.treeSha, '', { turn: ck.turn, stage: ck.stage }),
                     }, '回滚到此轮前')),
                   diff?.changed && Array.isArray(diff.files) && diff.files.length > 0
                     ? h('div', { className: 'acpCkMeta' },
@@ -5679,13 +5875,21 @@ window.__ModuleLoader__.load({
                   type: 'button',
                   className: 'acpInPermBtn acpInPermBtnAllow',
                   disabled: busyId === sess.childId,
-                  onClick: () => void handleAction(sess.childId, API_RESOLVE_PERMISSION, { childId: sess.childId, decision: 'allow' }, '已允许'),
+                  onClick: () => void handleAction(sess.childId, API_RESOLVE_PERMISSION, {
+                    childId: sess.childId,
+                    decision: 'allow',
+                    requestId: sess.pendingPermission.requestId || '',
+                  }, '已允许'),
                 }, '允许'),
                 h('button', {
                   type: 'button',
                   className: 'acpInPermBtn acpInPermBtnReject',
                   disabled: busyId === sess.childId,
-                  onClick: () => void handleAction(sess.childId, API_RESOLVE_PERMISSION, { childId: sess.childId, decision: 'reject' }, '已拒绝'),
+                  onClick: () => void handleAction(sess.childId, API_RESOLVE_PERMISSION, {
+                    childId: sess.childId,
+                    decision: 'reject',
+                    requestId: sess.pendingPermission.requestId || '',
+                  }, '已拒绝'),
                 }, '拒绝')))
             : null)
       }
@@ -5699,8 +5903,13 @@ window.__ModuleLoader__.load({
             h('button', {
               type: 'button',
               className: 'acpHubBtn acpHubBtnXs',
-              onClick: () => void handleAction('all', API_HIBERNATE, { childId: 'all' }, '已休眠全部空闲 ACP 进程'),
-            }, '全部休眠')),
+              disabled: busyId === 'all',
+              onClick: () => void handleAction('all', API_HIBERNATE, { childId: 'all' }, (res) => {
+                const n = Number(res?.hibernated ?? 0)
+                const extra = res?.note ? `（${res.note}）` : ''
+                return n > 0 ? `已休眠 ${n} 个空闲 ACP 进程${extra}` : `当前没有可休眠的空闲进程${extra}`
+              }),
+            }, busyId === 'all' ? '休眠中…' : '全部休眠')),
           linked.length === 0
             ? h('div', { className: 'acpHubHint' }, '当前主会话尚未委派或移交 ACP 任务。可点击顶栏「移交 ACP」或输入 /acp-handoff。')
             : linked.map(renderSessionRow)),
@@ -5721,6 +5930,11 @@ window.__ModuleLoader__.load({
       const [pendingRestore, setPendingRestore] = React.useState(null)
       const [err, setErr] = React.useState('')
 
+      React.useEffect(() => {
+        setPendingRestore(null)
+        setErr('')
+      }, [sid, turnNo])
+
       if (!isAcp || !live || !Number.isFinite(turnNo) || turnNo <= 0) return null
       const diffsMap = live.checkpointDiffs && typeof live.checkpointDiffs === 'object' ? live.checkpointDiffs : {}
       const diff = diffsMap[String(turnNo)] || (live.lastCheckpointDiff?.turn === turnNo ? live.lastCheckpointDiff : null)
@@ -5736,7 +5950,13 @@ window.__ModuleLoader__.load({
           await request(API_RESTORE_CHECKPOINT, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ childId: sid, treeSha: preCk.treeSha, ...(mode ? { mode } : {}) }),
+            body: JSON.stringify({
+              childId: sid,
+              treeSha: preCk.treeSha,
+              turn: preCk.turn,
+              stage: preCk.stage,
+              ...(mode ? { mode } : {}),
+            }),
           })
           setPendingRestore(null)
         } catch (restoreErr) {
@@ -5786,15 +6006,21 @@ window.__ModuleLoader__.load({
           : null,
         Array.isArray(diff.files) && diff.files.length > 0
           ? h('div', { className: 'acpTurnTailFiles' },
-            diff.files.slice(0, 10).map(f => h('button', {
-              key: `${f.status}:${f.path}`,
-              type: 'button',
-              className: 'acpTurnFileBtn',
-              title: `${f.status} ${f.path}`,
-              onClick: () => {
-                try { if (typeof openFile === 'function') openFile(f.path) } catch {}
-              },
-            }, `${f.status} ${f.path}`)))
+            diff.files.slice(0, 10).map((f) => {
+              const isDeleted = String(f.status || '').toUpperCase() === 'D'
+              const targetPath = f.openPath || f.path
+              return h('button', {
+                key: `${f.status}:${f.path}`,
+                type: 'button',
+                className: 'acpTurnFileBtn',
+                disabled: isDeleted,
+                title: isDeleted ? `已删除：${f.path}` : `${f.status} ${f.path}`,
+                onClick: () => {
+                  if (isDeleted) return
+                  try { if (typeof openFile === 'function') openFile(targetPath) } catch {}
+                },
+              }, `${f.status} ${f.path}`)
+            }))
           : null)
     }
 
@@ -5817,6 +6043,7 @@ window.__ModuleLoader__.load({
 
       if (ctx.on) {
         ctx.effect(() => ctx.on('connection/reset', () => {
+          invalidateUnifiedCatalogCache()
           bus.emit()
           hubLiveStore.reconnect()
         }), 'acp-hub: reset')
@@ -5935,6 +6162,8 @@ window.__ModuleLoader__.load({
         select: selectNativeReadOnlySubagent,
       }, NativeSubagentReadOnlyWithDock))
 
+      let activeApply = true
+      registeredToolViews.clear()
       slotRegistrar = (toolKey) => {
         ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({
           name: 'tool.call.toolview',
@@ -5942,11 +6171,19 @@ window.__ModuleLoader__.load({
         }, AcpAgentCall))
       }
 
+      ctx.effect(() => () => {
+        activeApply = false
+        registeredToolViews.clear()
+        slotRegistrar = null
+        if (runtimeCtx === ctx) runtimeCtx = null
+      }, 'acp-hub: toolview registry cleanup')
+
       for (const key of PRESET_KEYS) {
         ensureToolViewRegistered(key)
       }
 
       void request(API_STATE).then((body) => {
+        if (!activeApply) return
         for (const agent of body?.agents || []) {
           ensureToolViewRegistered(agent.id)
         }
