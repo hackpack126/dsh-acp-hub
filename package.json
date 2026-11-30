@@ -81,7 +81,7 @@
     "test:client": "node test/client-smoke.mjs",
     "test:activation": "node test/activation-smoke.mjs",
     "test:regression": "node test/regression-fixes.mjs",
-    "test:contract": "node --check index.js && node --check lib/context-bridge.js && node --check lib/checkpoints.js && node --check lib/profile-sync.js && node --check lib/sse-hub.js && node --check lib/quota.js && node --check client.js && node --input-type=module -e \"import { runHostContractSmokeTest } from './index.js'; await runHostContractSmokeTest();\" && node test/activation-smoke.mjs && node test/client-smoke.mjs && node test/regression-fixes.mjs",
+    "test:contract": "node --check index.js && node --check lib/context-bridge.js && node --check lib/checkpoints.js && node --check lib/profile-sync.js && node --check lib/sse-hub.js && node --check lib/quota.js && node --check lib/settlement.js && node --check client.js && node --input-type=module -e \"import { runHostContractSmokeTest } from './index.js'; await runHostContractSmokeTest();\" && node test/settlement-unit.mjs && node test/settlement-bugs.mjs && node test/inspect-smoke.mjs && node test/activation-smoke.mjs && node test/client-smoke.mjs && node test/regression-fixes.mjs",
     "test": "npm run test:contract"
   }
 }

@@ -37,11 +37,23 @@ import {
 import { homedir, tmpdir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { Readable, Writable } from 'node:stream'
+import { zstdCompressSync, zstdDecompressSync } from 'node:zlib'
 import { client as createAcpClientApp, methods, ndJsonStream, PROTOCOL_VERSION } from '@agentclientprotocol/sdk'
 import { buildContextBridge, clipText, extractTextFromContent, formatContextBridgePrefix } from './lib/context-bridge.js'
 import { createCheckpointService, runGitSync } from './lib/checkpoints.js'
 import { syncDesktopModelsToAcpProfile as syncDesktopModelsToAcpProfileImpl } from './lib/profile-sync.js'
 import { createQuotaService, parseAntigravityQuotaOutput } from './lib/quota.js'
+import {
+  SETTLEMENT_DEFAULTS,
+  buildBatchNotice,
+  buildSettlementNotice,
+  decideClosingReport,
+  formatBridgeDigest,
+  normalizeSettlement,
+  resolveSessionTurnsDir,
+  spillClosingReport,
+  withDeadline,
+} from './lib/settlement.js'
 import { closeAllSseSubscribers, deriveSessionTitleFromPrompt, emitHubEvent, subscribeHubEvents } from './lib/sse-hub.js'
 
 export {
@@ -55,6 +67,211 @@ export {
   createQuotaService,
 }
 
+/**
+ * Active settlement policy. Replaced on every `apply()` so a profile reload
+ * re-reads `config.settlement` instead of keeping a stale mode.
+ */
+let activeSettlement = { ...SETTLEMENT_DEFAULTS }
+function getSettlementPolicy() {
+  return activeSettlement
+}
+
+/** childId -> normalized cwd for in-flight runs. */
+const activeRunCwds = new Map()
+/** normalized cwd -> childIds currently running there. */
+const activeCwdRuns = new Map()
+/** childIds that shared a cwd with a sibling run during their turn. */
+const overlappedRuns = new Set()
+
+function normalizeRunCwd(cwd) {
+  const raw = String(cwd ?? '').trim()
+  if (!raw) return ''
+  let normalized
+  try {
+    normalized = resolve(raw)
+  } catch {
+    normalized = raw
+  }
+  // Windows paths are case-insensitive and may mix separators.
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized
+}
+
+function trackRunCwd(childId, cwd) {
+  const key = normalizeRunCwd(cwd)
+  if (!childId || !key) return
+  const previous = activeRunCwds.get(childId)
+  if (previous && previous !== key) untrackRunCwd(childId)
+  activeRunCwds.set(childId, key)
+  const peers = activeCwdRuns.get(key) ?? new Set()
+  // Mark BOTH sides: the earlier finisher must also learn that a sibling was
+  // writing while it ran, otherwise only the later one warns.
+  for (const peer of peers) overlappedRuns.add(peer)
+  peers.add(childId)
+  activeCwdRuns.set(key, peers)
+  if (peers.size > 1) overlappedRuns.add(childId)
+}
+
+function untrackRunCwd(childId) {
+  const key = activeRunCwds.get(childId)
+  activeRunCwds.delete(childId)
+  overlappedRuns.delete(childId)
+  if (!key) return
+  const peers = activeCwdRuns.get(key)
+  if (!peers) return
+  peers.delete(childId)
+  if (peers.size === 0) activeCwdRuns.delete(key)
+}
+
+function hasConcurrentWorkspaceWriter(childId, cwd) {
+  if (overlappedRuns.has(childId)) return true
+  const key = normalizeRunCwd(cwd)
+  if (!key) return false
+  const peers = activeCwdRuns.get(key)
+  if (!peers) return false
+  for (const otherId of peers) {
+    if (otherId !== childId) return true
+  }
+  return false
+}
+
+/**
+ * In-flight `batchId` fan-in groups.
+ *
+ * Memory-only on purpose: after a host restart nothing re-creates a group, so a
+ * late child settles as an individual notice instead of vanishing into a group
+ * nobody will ever flush.
+ */
+const pendingBatches = new Map()
+
+function registerBatchExpectation(batchId, windowMs) {
+  if (!batchId) return
+  const existing = pendingBatches.get(batchId)
+  if (existing) {
+    existing.expected += 1
+    return
+  }
+  pendingBatches.set(batchId, {
+    batchId,
+    expected: 1,
+    windowMs: Math.max(0, Math.trunc(Number(windowMs) || 0)),
+    entries: [],
+    parent: null,
+    timer: null,
+    flushed: false,
+    firstSettledAt: 0,
+  })
+}
+
+/**
+ * Undo a registration whose run never started (validation error, spawn failure).
+ * Without this the batch waits forever for a member that will never report.
+ */
+function releaseBatchExpectation(batchId) {
+  if (!batchId) return
+  const batch = pendingBatches.get(batchId)
+  if (!batch) return
+  batch.expected -= 1
+  if (batch.expected <= 0 && batch.entries.length === 0) {
+    if (batch.timer) {
+      clearTimeout(batch.timer)
+      batch.timer = null
+    }
+    pendingBatches.delete(batchId)
+    return
+  }
+  if (batch.entries.length >= batch.expected) flushBatch(batch)
+}
+
+function flushBatch(batch) {
+  if (!batch || batch.flushed) return
+  batch.flushed = true
+  if (batch.timer) {
+    clearTimeout(batch.timer)
+    batch.timer = null
+  }
+  pendingBatches.delete(batch.batchId)
+  const parent = batch.parent
+  if (!parent) return
+  const body = buildBatchNotice({
+    batchId: batch.batchId,
+    entries: batch.entries,
+    expected: batch.expected,
+    windowMs: batch.windowMs,
+  })
+  // The envelope must describe the batch, not assume success: a batch of failures
+  // previously reported `completed`.
+  const stops = batch.entries.map(entry => String(entry?.stop ?? 'completed'))
+  const overallStop = stops.length === 0
+    ? 'completed'
+    : (stops.every(s => s === 'completed')
+      ? 'completed'
+      : (stops.every(s => s === 'aborted') ? 'aborted' : 'error'))
+  try {
+    parent.followup({
+      id: makeId('acp-batch'),
+      role: 'user',
+      content: text(body),
+      source: {
+        kind: 'subagent-settled',
+        form: 'notice',
+        summary: `batch ${batch.batchId} ${batch.entries.length}/${batch.expected}`,
+        stopReason: overallStop,
+        senderSessionId: batch.entries[0]?.childId || '',
+      },
+    })
+  } catch {}
+}
+
+function enqueueBatchEntry(batchId, entry, parent) {
+  const batch = pendingBatches.get(batchId)
+  if (!batch) return false
+  batch.parent = parent || batch.parent
+  batch.entries.push(entry)
+  if (!batch.firstSettledAt) {
+    batch.firstSettledAt = Date.now()
+    if (batch.windowMs > 0) {
+      batch.timer = setTimeout(() => flushBatch(batch), batch.windowMs)
+      if (typeof batch.timer?.unref === 'function') batch.timer.unref()
+    }
+  }
+  // `windowMs: 0` means "no hold": flush as soon as this member arrives.
+  if (batch.windowMs === 0 || batch.entries.length >= batch.expected) flushBatch(batch)
+  return true
+}
+
+/** Drop every pending group so a profile reload cannot leave stale timers behind. */
+function clearPendingBatches() {
+  for (const batch of pendingBatches.values()) {
+    if (batch.timer) clearTimeout(batch.timer)
+    batch.timer = null
+    batch.flushed = true
+  }
+  pendingBatches.clear()
+}
+
+/**
+ * Internals exposed for the regression suite only. They are not part of the plugin
+ * contract and carry no behaviour of their own.
+ */
+export const __testing = {
+  normalizeRunCwd,
+  trackRunCwd,
+  untrackRunCwd,
+  hasConcurrentWorkspaceWriter,
+  activeRunCwds,
+  activeCwdRuns,
+  overlappedRuns,
+  registerBatchExpectation,
+  releaseBatchExpectation,
+  enqueueBatchEntry,
+  flushBatch,
+  clearPendingBatches,
+  pendingBatches,
+  // Declared further down; getters avoid touching them during module initialisation.
+  get pendingPermissions() { return pendingPermissions },
+  get activeRuns() { return activeRuns },
+}
+
 export const name = 'acp-hub'
 export const inject = ['tools', 'sessions', 'subprocess', 'connection', 'commands']
 
@@ -64,7 +281,7 @@ const MINIMAX_SESSION_ID_RE = /^mvs_[A-Za-z0-9_-]+$/
 const RESERVED_TOOL_NAMES = new Set([
   'read', 'write', 'edit', 'bash', 'glob', 'grep', 'subagent', 'subagent_fork',
   'delegate_acp', 'list_acp_agents', 'acp_set_model', 'acp_delete_session', 'acp_hibernate',
-  'acp_checkpoints', 'handoff_to_acp', 'acp-stop', 'acp-handoff',
+  'acp_checkpoints', 'acp_inspect', 'handoff_to_acp', 'acp-stop', 'acp-handoff',
   'list_roster_agents', 'delegate_to_roster_agent',
 ])
 const MAX_STORED_SESSIONS = 300
@@ -3730,6 +3947,36 @@ export function wrapPersistenceHandle(ctx, session, handle) {
   }
 }
 
+/**
+ * Build a schema-compliant `turn/end` reason payload.
+ *
+ * DSH runtime contracts require:
+ * - `completed`: `{ kind: 'completed' }`
+ * - `aborted`: `{ kind: 'aborted', reason: { kind: 'user' } }` (mandatory inner `reason` object)
+ *   Otherwise `dsh-client-ui-chat`'s `endFailure` throws `Cannot read properties of undefined (reading 'kind')`.
+ * - `error`: `{ kind: 'error', error: { message, code } }` (mandatory inner `error` object)
+ *   Otherwise DSH's continuation projection throws `Cannot read properties of undefined (reading 'code')`.
+ */
+export function buildTurnEndReason(stop, error = null) {
+  if (stop === 'completed') {
+    return { kind: 'completed' }
+  }
+  if (stop === 'aborted') {
+    return { kind: 'aborted', reason: { kind: 'user' } }
+  }
+  const msg = typeof error === 'string'
+    ? error
+    : (error?.message || (typeof stop === 'string' ? stop : 'ACP execution error'))
+  const code = typeof error?.code === 'string' ? error.code : 'UNKNOWN'
+  return {
+    kind: 'error',
+    error: {
+      message: msg,
+      code,
+    },
+  }
+}
+
 export function computeNextTurnAndRepairOpenTail(session, fallbackPrevTurn = 0) {
   let maxTurn = fallbackPrevTurn
   let openTurn = null
@@ -3757,7 +4004,7 @@ export function computeNextTurnAndRepairOpenTail(session, fallbackPrevTurn = 0) 
       if (openStep !== null) {
         try { session.append('step/end', { turn: openTurn, step: openStep }) } catch {}
       }
-      try { session.append('turn/end', { turn: openTurn, reason: { kind: 'aborted' } }) } catch {}
+      try { session.append('turn/end', { turn: openTurn, reason: buildTurnEndReason('aborted') }) } catch {}
     }
   } catch {}
   return Math.max(1, maxTurn + 1)
@@ -3888,27 +4135,68 @@ const PERMISSION_WAIT_TIMEOUT_MS = 5 * 60 * 1000
  * falling back to a spec-compliant `session/title` append so the sidebar, header, and search
  * index show a real title instead of a generic placeholder.
  */
-export function applySessionAutoTitle(ctx, session, rawPrompt, fallbackTitle = 'ACP 会话') {
-  if (!session) return ''
-  const title = deriveSessionTitleFromPrompt(rawPrompt, fallbackTitle)
-  if (!title) return ''
+export function setSessionTitle(ctx, session, title) {
+  const value = String(title ?? '').trim()
+  if (!session || !value) return ''
   try {
     const titleSvc = ctx?.get?.('sessionTitle')
     if (titleSvc && typeof titleSvc.rename === 'function') {
-      const snap = titleSvc.rename(session, title)
-      return snap?.title || title
+      const snap = titleSvc.rename(session, value)
+      return snap?.title || value
     }
   } catch {}
   try {
     safeAppendEvent(session, 'session/title', {
-      title,
+      title: value,
       messageSeqs: [],
       source: { kind: 'user' },
     }, undefined, ctx)
-    return title
+    return value
   } catch {
     return ''
   }
+}
+
+/**
+ * Title for a delegated child so the sidebar can tell siblings apart.
+ *
+ * `agent · task summary · batch:<id> · <8-char child suffix>` keeps the three things a
+ * person scans for first — which engine, which job, which sibling — and the suffix makes
+ * two identical prompts under the same batch distinguishable.
+ */
+export function buildChildSessionTitle({ label = 'ACP', task = '', batchId = '', childId = '', maxChars = 64 } = {}) {
+  const sep = ' · '
+  const shortId = String(childId ?? '').replace(/^session-acp-/, '').slice(0, 8)
+  // Tail first: batch + suffix are the identifying parts, so they must survive clipping.
+  const tailParts = []
+  if (batchId) tailParts.push(`batch:${batchId}`)
+  if (shortId) tailParts.push(shortId)
+  const tail = tailParts.length > 0 ? `${sep}${tailParts.join(sep)}` : ''
+  const head = String(label || 'ACP')
+  const rawSummary = String(deriveSessionTitleFromPrompt(task, '') ?? '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const budget = Math.max(0, maxChars - head.length - tail.length - sep.length)
+  let summary = rawSummary
+  if (summary.length > budget) {
+    summary = budget > 1 ? `${summary.slice(0, budget - 1)}…` : ''
+  }
+  const composed = `${head}${summary ? `${sep}${summary}` : ''}${tail}`
+  if (composed.length <= maxChars) return composed
+  return `${composed.slice(0, Math.max(1, maxChars - 1))}…`
+}
+
+/** Short, badge-safe form of a batch id. */
+export function batchIdShort(batchId) {
+  const value = String(batchId ?? '').trim()
+  return value.length <= 16 ? value : `${value.slice(0, 15)}…`
+}
+
+export function applySessionAutoTitle(ctx, session, rawPrompt, fallbackTitle = 'ACP 会话') {
+  if (!session) return ''
+  const title = deriveSessionTitleFromPrompt(rawPrompt, fallbackTitle)
+  if (!title) return ''
+  return setSessionTitle(ctx, session, title)
 }
 
 /**
@@ -4330,6 +4618,7 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
   const isStandalone = Boolean(priorRecord?.standalone || options.standalone)
   const cwd = options.cwd ?? activeSpec.cwd ?? priorRecord?.cwd ?? parentSession?.header?.cwd ?? process.cwd()
   const notifyParent = !isStandalone && options.notifyParent !== false
+  trackRunCwd(targetChildId, cwd)
 
   let acquired
   try {
@@ -4349,6 +4638,8 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
     )
   } catch (acquireErr) {
     startingRuns.delete(targetChildId)
+    // Nothing runs for this child, so its cwd registration must not survive.
+    untrackRunCwd(targetChildId)
     throw acquireErr
   }
 
@@ -4357,7 +4648,12 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
   const persistence = acquired.persistence
   const turnNo = acquired.turnNo
   const runGeneration = routePlan.nextGeneration
-  const badgeLabel = `${activeSpec.name} · ${activeAgentKey}`
+  // Resolve the batch id BEFORE `state` exists: `state` is declared further down, and
+  // touching it here threw "Cannot access 'state' before initialization" on every run.
+  const runBatchId = typeof options.batchId === 'string' ? options.batchId.trim() : ''
+  const badgeLabel = runBatchId
+    ? `${activeSpec.name} · ${batchIdShort(runBatchId)}`
+    : `${activeSpec.name} · ${activeAgentKey}`
   const family = inferClientFamily(activeAgentKey, activeSpec)
   const catalogCurrent = lookupCachedCatalogCurrent(resolvedCommand, activeSpec)
   const effectiveModel = extractEffectiveModelHint(family, activeSpec.model, catalogCurrent)
@@ -4390,6 +4686,27 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
 
   const basePromptText = composeTaskPrompt(activeSpec, rawTask, Boolean(priorRecord && turnNo > 1 && !routePlan.isCrossEngine))
   let finalPromptText = basePromptText
+  // Opt-in parent-context injection. A fresh ACP child otherwise has no idea what the
+  // main session is working on; 'compact' prepends the deterministic 6-slot
+  // ContextBridge, while the default 'none' keeps clean-slate isolation (unbiased
+  // review, independent second opinion).
+  if (options.contextMode === 'compact' && !priorRecord && parentSession) {
+    try {
+      const parentBridge = buildContextBridge(parentSession, -1, 6000)
+      if (parentBridge?.hasContent) {
+        const prefix = formatContextBridgePrefix(parentBridge.bridge, {
+          fromEngine: 'dsh-main-session',
+          toEngine: activeAgentKey,
+          cwd,
+        })
+        // Same delimiters the cross-engine path uses, so a later handoff can strip the
+        // bridge instead of re-embedding it as an ordinary user turn.
+        finalPromptText = `${prefix}\n\nACP_HUB_CURRENT_USER_MESSAGE_BEGIN\n${basePromptText}\nACP_HUB_CURRENT_USER_MESSAGE_END`
+      }
+    } catch (bridgeErr) {
+      ctx.logger?.warn?.(`acp-hub: parent context bridge failed: ${String(bridgeErr?.message ?? bridgeErr)}`)
+    }
+  }
   childSession.append('user/message', {
     id: makeId('acp-task'),
     role: 'user',
@@ -4398,8 +4715,19 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
   }, { surfaceOp: 'append' })
 
   let autoTitle = priorRecord?.title || ''
-  if (isStandalone && turnNo === 1 && !autoTitle) {
-    autoTitle = applySessionAutoTitle(ctx, childSession, rawTask, `${activeSpec.name} 会话`)
+  if (turnNo === 1 && !autoTitle) {
+    if (isStandalone) {
+      autoTitle = applySessionAutoTitle(ctx, childSession, rawTask, `${activeSpec.name} 会话`)
+    } else {
+      // Delegated children used to get no title at all, so every sibling looked the same
+      // in the sidebar. Compose one that carries engine, task, batch and a unique suffix.
+      autoTitle = setSessionTitle(ctx, childSession, buildChildSessionTitle({
+        label: activeSpec.name,
+        task: rawTask,
+        batchId: runBatchId,
+        childId,
+      }))
+    }
   }
   // Flush the opening turn events right away so newly created standalone sessions are
   // immediately visible to DSH's session list and projections without timed focus-stealing retries.
@@ -4442,8 +4770,11 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
     contextUsage: undefined,
     completedTools: new Set(),
     toolResultSeen: false,
+    /** Sticky across steps: true once any step of this turn finished tool calls. */
+    turnToolWork: false,
     deferredChunks: [],
     generation: runGeneration,
+    batchId: runBatchId,
   }
 
   const flushPendingContextWindow = () => {
@@ -4497,6 +4828,9 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
       state.stepText = ''
     },
     onAllStepToolsFinished: ({ advanceStepOnly }) => {
+      // NOT a work signal: the coordinator drains this callback even when a step had
+      // zero tools (see `drainAfterStepTools`). Real tool activity is recorded when a
+      // `tool_call` update arrives.
       if (advanceStepOnly) {
         advanceToNextStep()
         return
@@ -4630,6 +4964,9 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
           }
           case 'tool_call':
           case 'tool_call_update': {
+            // The only trustworthy "this turn used tools" evidence: an actual tool call
+            // from the agent. Sticky for the whole turn, unlike `toolResultSeen`.
+            state.turnToolWork = true
             const rawCallId = String(update.toolCallId || '')
             if (rawCallId !== '' && state.completedTools.has(rawCallId)) break
             if (!coordinator.hasTool(rawCallId) && coordinator.idleInStep() && state.toolResultSeen) {
@@ -5116,13 +5453,19 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
           state.contextUsage,
           { priorSqliteRowsConsumed: stream.zcodeRowsConsumed },
         )
+        // Count streamed TOOL CALLS before `finishAll` clears `stream.blocks`. Reading the
+        // list afterwards yields 0; counting text blocks instead would mark every one-word
+        // answer as "did real work" and wrap it in a redundant digest.
+        const toolCallsBeforeFinish = Array.isArray(stream.blocks)
+          ? stream.blocks.filter(block => block?.type === 'tool-call').length
+          : 0
         stream.finishAll(finalUsage, finalRoute)
         state.finished = true
         childSession.append('step/end', { turn: turnNo, step: stream.step })
         flushPendingContextWindow()
         childSession.append('turn/end', {
           turn: turnNo,
-          reason: { kind: stop === 'completed' ? 'completed' : (stop === 'aborted' ? 'aborted' : 'error') },
+          reason: buildTurnEndReason(stop),
         })
 
         // Advance this engine's incremental ContextBridge cursor after turn settlement
@@ -5170,71 +5513,98 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
         }
         publishMirrorStatus(ctx, mirrorAgent, 'idle')
 
-        // Post-turn checkpoint as an outbox-style async effect: yield first so turn settlement
-        // and `activeRuns` cleanup never wait on git I/O, and use async git calls so host stays responsive.
-        void (async () => {
-          await new Promise(resolveImmediate => setImmediate(resolveImmediate))
-          if (deletedSessionIds.has(childId)) return
-          try {
-            const postCheckpoint = await captureGitCheckpointAsync(cwd, childId, turnNo, 'post')
-            const checkpointDiff = (preCheckpoint && postCheckpoint)
-              ? await summarizeGitCheckpointDiffAsync(cwd, preCheckpoint.treeSha, postCheckpoint.treeSha, {
-                untrackedExcluded: preCheckpoint.includesUntracked === false
-                  || postCheckpoint.includesUntracked === false,
-              })
-              : null
-            if (deletedSessionIds.has(childId)) return
-            const latestLedger = lookupContinuationEntry(childId)
-            const existingCheckpoints = Array.isArray(latestLedger?.checkpoints) ? latestLedger.checkpoints : []
-            const checkpointHistory = [
-              ...existingCheckpoints.filter(c => !(c.turn === turnNo && c.stage === 'post')),
-              ...(preCheckpoint && !existingCheckpoints.some(c => c.turn === turnNo && c.stage === 'pre')
-                ? [preCheckpoint]
-                : []),
-              ...(postCheckpoint ? [postCheckpoint] : []),
-            ].slice(-24)
-            const existingDiffs = (latestLedger?.checkpointDiffs && typeof latestLedger.checkpointDiffs === 'object')
-              ? latestLedger.checkpointDiffs
-              : {}
-            const nextDiffs = checkpointDiff
-              ? Object.fromEntries(
-                Object.entries({ ...existingDiffs, [String(turnNo)]: { turn: turnNo, ...checkpointDiff } })
-                  .sort(([a], [b]) => Number(a) - Number(b))
-                  .slice(-12),
-              )
-              : existingDiffs
-            recordContinuationEntry(childId, {
-              checkpoints: checkpointHistory,
-              checkpointDiffs: nextDiffs,
-              checkpointPending: false,
-              ...(checkpointDiff ? { lastCheckpointDiff: { turn: turnNo, ...checkpointDiff } } : {}),
-            })
-          } catch (effectErr) {
-            ctx.logger?.warn?.(`acp-hub: post-turn checkpoint for ${childId} failed: ${String(effectErr?.message ?? effectErr)}`)
-            const diag = lastCheckpointDiagnostic(childId) || lastCheckpointDiagnostic()
-            recordContinuationEntry(childId, {
-              checkpointPending: false,
-              ...(diag ? { checkpointDiagnostic: diag } : {}),
-            })
-          }
-        })()
-
+        // ---- Parent notice + post-turn checkpoint ------------------------------
+        //
+        // `enhanced` (default) runs both in ONE detached coroutine: the checkpoint is
+        // awaited behind a bounded deadline so the notice can carry THIS turn's diff
+        // (reading the ledger synchronously used to race and report the previous turn),
+        // while the turn, `activeRuns`, and the client still settle without waiting —
+        // nothing below this line is awaited by the caller.
+        //
+        // `legacy` reproduces the v0.6.2 ordering exactly: notice first, checkpoint after.
+        const settlementPolicy = getSettlementPolicy()
         const targetParent = notifyParent ? resolveParentAgent() : null
-        if (targetParent) {
-          const resumeHint = activeSpec.allowResume === false
-            ? `Continuation policy: clean-slate only (same-session continuation is disabled for ${activeSpec.name}; omit resumeChildId on future calls).`
-            : (canResume || canLoad)
-              ? `Optional continuation (childId="${childId}"): do NOT resume by default — pass resumeChildId="${childId}" ONLY if a follow-up directly depends on this subagent's prior context/edits; omit resumeChildId to start a fresh independent subagent for unrelated tasks or unbiased review.`
-              : `childId="${childId}" (external ACP agent did not advertise session resume).`
+        const resumeHint = activeSpec.allowResume === false
+          ? `Continuation policy: clean-slate only (same-session continuation is disabled for ${activeSpec.name}; omit resumeChildId on future calls).`
+          : (canResume || canLoad)
+            ? `Optional continuation (childId="${childId}"): do NOT resume by default — pass resumeChildId="${childId}" ONLY if a follow-up directly depends on this subagent's prior context/edits; omit resumeChildId to start a fresh independent subagent for unrelated tasks or unbiased review.`
+            : `childId="${childId}" (external ACP agent did not advertise session resume).`
+        const closing = decideClosingReport({
+          stepText: state.stepText,
+          stop,
+          step: stream.step,
+          stepSettled: stream.stepSettled,
+          toolCallCount: toolCallsBeforeFinish,
+          toolResultSeen: state.turnToolWork,
+          shortReplyChars: settlementPolicy.shortReplyChars,
+        })
+        const concurrentWorkspaceWrites = hasConcurrentWorkspaceWriter(childId, cwd)
+        // Keep the inputs that produced this decision: if a later build ever misjudges
+        // "did work", `acp_inspect` can show why without another live repro.
+        recordContinuationEntry(childId, {
+          lastClosingDecision: {
+            stop,
+            step: Number(stream.step) || 0,
+            toolCallsInFinalStep: toolCallsBeforeFinish,
+            turnToolWork: Boolean(state.turnToolWork),
+            textChars: closing.text.length,
+            busy: closing.busy,
+            fallback: closing.needsBridgeFallback,
+            at: Date.now(),
+          },
+        })
 
+        const emitSettlementNotice = ({ diff = null, checkpointPending = false, bridgeFallbackText = '' } = {}) => {
+          if (!targetParent || deletedSessionIds.has(childId)) {
+            if (settlementPolicy.mode === 'enhanced' && state.batchId) {
+              releaseBatchExpectation(state.batchId)
+            }
+            return
+          }
+          let spill = null
+          if (settlementPolicy.mode === 'enhanced' && closing.text.length > settlementPolicy.spillThreshold) {
+            const turnsDir = resolveSessionTurnsDir(dshHomeRoot(), childId)
+            spill = spillClosingReport({ dir: turnsDir, turn: turnNo, text: closing.text })
+          }
+          // Fan-in: when this child belongs to a batch, hold the notice so one
+          // aggregated message wakes the parent instead of N separate turns.
+          if (settlementPolicy.mode === 'enhanced' && state.batchId) {
+            const queued = enqueueBatchEntry(state.batchId, {
+              label: activeSpec.name,
+              agentKey: activeAgentKey,
+              childId,
+              turn: turnNo,
+              stop,
+              closingText: closing.text,
+              diffStat: String(diff?.stat ?? ''),
+              spillPath: spill?.path || '',
+              checkpointPending: Boolean(checkpointPending),
+              bridgeDigest: bridgeFallbackText,
+              concurrentWorkspaceWrites,
+            }, targetParent)
+            if (queued) return
+          }
+          const body = buildSettlementNotice({
+            label: activeSpec.name,
+            agentKey: activeAgentKey,
+            childId,
+            turn: turnNo,
+            stop,
+            resumeHint,
+            closingText: closing.text,
+            bridgeFallbackText,
+            spill,
+            previewChars: settlementPolicy.previewChars,
+            diff,
+            checkpointPending,
+            concurrentWorkspaceWrites,
+            legacyNoticeChars: settlementPolicy.legacyNoticeChars,
+            mode: settlementPolicy.mode,
+          })
           const notice = {
             id: makeId('acp-notice'),
             role: 'user',
-            content: text([
-              `Background ACP subagent ${activeSpec.name} (${activeAgentKey}, childId=${childId}, round=${turnNo}) ${stop === 'completed' ? 'finished' : `ended with ${stop}`}.`,
-              resumeHint,
-              state.stepText ? `Its closing message:\n${state.stepText.slice(0, 14000)}` : 'It left no closing message.',
-            ].join('\n\n')),
+            content: text(body),
             source: {
               kind: 'subagent-settled',
               form: 'notice',
@@ -5245,6 +5615,95 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
           }
           try { targetParent.followup(notice) } catch {}
         }
+
+        // A stub final answer gets the structured digest; a plain short answer to a
+        // short question stays untouched.
+        const buildBridgeFallbackText = () => {
+          if (!closing.needsBridgeFallback) return ''
+          try {
+            const bridge = buildContextBridge(childSession, priorSeqBeforeTurn, 3000)
+            return bridge?.hasContent ? formatBridgeDigest(bridge.bridge) : ''
+          } catch {
+            return ''
+          }
+        }
+
+        if (settlementPolicy.mode === 'legacy') emitSettlementNotice()
+
+        // Outbox-style: yield first so settlement never waits on git I/O, and use async
+        // git calls so the host stays responsive.
+        void (async () => {
+          await new Promise(resolveImmediate => setImmediate(resolveImmediate))
+          if (deletedSessionIds.has(childId)) {
+            if (settlementPolicy.mode === 'enhanced' && state.batchId) {
+              releaseBatchExpectation(state.batchId)
+            }
+            return
+          }
+          const checkpointJob = (async () => {
+            try {
+              const postCheckpoint = await captureGitCheckpointAsync(cwd, childId, turnNo, 'post')
+              const checkpointDiff = (preCheckpoint && postCheckpoint)
+                ? await summarizeGitCheckpointDiffAsync(cwd, preCheckpoint.treeSha, postCheckpoint.treeSha, {
+                  untrackedExcluded: preCheckpoint.includesUntracked === false
+                    || postCheckpoint.includesUntracked === false,
+                })
+                : null
+              if (deletedSessionIds.has(childId)) return null
+              const latestLedger = lookupContinuationEntry(childId)
+              const existingCheckpoints = Array.isArray(latestLedger?.checkpoints) ? latestLedger.checkpoints : []
+              const checkpointHistory = [
+                ...existingCheckpoints.filter(c => !(c.turn === turnNo && c.stage === 'post')),
+                ...(preCheckpoint && !existingCheckpoints.some(c => c.turn === turnNo && c.stage === 'pre')
+                  ? [preCheckpoint]
+                  : []),
+                ...(postCheckpoint ? [postCheckpoint] : []),
+              ].slice(-24)
+              const existingDiffs = (latestLedger?.checkpointDiffs && typeof latestLedger.checkpointDiffs === 'object')
+                ? latestLedger.checkpointDiffs
+                : {}
+              const nextDiffs = checkpointDiff
+                ? Object.fromEntries(
+                  Object.entries({ ...existingDiffs, [String(turnNo)]: { turn: turnNo, ...checkpointDiff } })
+                    .sort(([a], [b]) => Number(a) - Number(b))
+                    .slice(-12),
+                )
+                : existingDiffs
+              recordContinuationEntry(childId, {
+                checkpoints: checkpointHistory,
+                checkpointDiffs: nextDiffs,
+                checkpointPending: false,
+                ...(checkpointDiff ? { lastCheckpointDiff: { turn: turnNo, ...checkpointDiff } } : {}),
+              })
+              return checkpointDiff
+            } catch (effectErr) {
+              ctx.logger?.warn?.(`acp-hub: post-turn checkpoint for ${childId} failed: ${String(effectErr?.message ?? effectErr)}`)
+              const diag = lastCheckpointDiagnostic(childId) || lastCheckpointDiagnostic()
+              recordContinuationEntry(childId, {
+                checkpointPending: false,
+                ...(diag ? { checkpointDiagnostic: diag } : {}),
+              })
+              return null
+            }
+          })()
+
+          let diffForNotice = null
+          let checkpointPending = false
+          if (settlementPolicy.mode === 'enhanced') {
+            const waited = await withDeadline(checkpointJob, settlementPolicy.checkpointWaitMs)
+            diffForNotice = waited.timedOut ? null : (waited.value || null)
+            checkpointPending = waited.timedOut
+          } else {
+            void checkpointJob.catch(() => {})
+          }
+          if (settlementPolicy.mode === 'enhanced') {
+            emitSettlementNotice({
+              diff: diffForNotice,
+              checkpointPending,
+              bridgeFallbackText: buildBridgeFallbackText(),
+            })
+          }
+        })()
       } catch (error) {
         state.finished = true
         await updateChain.catch(() => {})
@@ -5267,7 +5726,7 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
         stream.finishAll(finalUsage, finalRoute)
         childSession.append('step/end', { turn: turnNo, step: stream.step })
         flushPendingContextWindow()
-        childSession.append('turn/end', { turn: turnNo, reason: { kind: stop === 'aborted' ? 'aborted' : 'error' } })
+        childSession.append('turn/end', { turn: turnNo, reason: buildTurnEndReason(stop, error) })
         // A failed/aborted turn may have left the child in an unknown state: hibernate it
         keepWarm = false
         await hibernateWarmSession(childId, state.cancelled ? 'turn-cancelled' : 'turn-error')
@@ -5278,7 +5737,30 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
         })
         publishMirrorStatus(ctx, mirrorAgent, 'idle')
         const targetParent = notifyParent ? resolveParentAgent() : null
-        if (targetParent) {
+        // A failed or cancelled member still has to settle its batch slot, otherwise the
+        // siblings wait out the whole window and an all-failed batch never flushes.
+        let queuedInBatch = false
+        if (getSettlementPolicy().mode === 'enhanced' && state.batchId) {
+          if (!targetParent || deletedSessionIds.has(childId)) {
+            releaseBatchExpectation(state.batchId)
+            queuedInBatch = true
+          } else {
+            queuedInBatch = enqueueBatchEntry(state.batchId, {
+              label: activeSpec.name,
+              agentKey: activeAgentKey,
+              childId,
+              turn: turnNo,
+              stop,
+              closingText: state.cancelled
+                ? ''
+                : `failed: ${String(error?.message ?? error)}`,
+              diffStat: '',
+              spillPath: '',
+              checkpointPending: false,
+            }, targetParent)
+          }
+        }
+        if (targetParent && !queuedInBatch) {
           try {
             targetParent.followup({
               id: makeId('acp-notice'),
@@ -5299,6 +5781,7 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
       } finally {
         clearForceKillTimer()
         startingRuns.delete(targetChildId)
+        untrackRunCwd(childId)
         // Any permission approvals still waiting on this turn can never be answered now:
         // cancel all of them so `pendingPermissions` and their 5-minute timers never leak.
         cancelAllPendingPermissions(childId)
@@ -5354,8 +5837,25 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
     coordinator.flushAllIncomplete('ACP failed to start')
     stream.append('text', `ACP startup error: ${String(error?.message ?? error)}`)
     stream.finishAll()
-    childSession.append('step/end', { turn: turnNo, step: stream.step })
-    childSession.append('turn/end', { turn: turnNo, reason: { kind: 'error' } })
+    // Only close a turn this run actually opened. Appending `step/end`/`turn/end` without a
+    // matching `turn/start` leaves a log that fails projection on reopen
+    // ("Cannot read properties of undefined (reading 'code')").
+    const startedTurn = (() => {
+      try {
+        const events = typeof childSession.snapshotEvents === 'function' ? childSession.snapshotEvents() : []
+        return events.some(ev => ev?.type === 'turn/start' && Number(ev?.data?.turn) === turnNo)
+      } catch {
+        return false
+      }
+    })()
+    if (startedTurn) {
+      childSession.append('step/end', { turn: turnNo, step: stream.step })
+      childSession.append('turn/end', { turn: turnNo, reason: buildTurnEndReason('error', error) })
+    } else {
+      // Nothing ran: leave a well-formed, terminated empty turn so the stored log stays projectable.
+      childSession.append('turn/start', { turn: turnNo })
+      childSession.append('turn/end', { turn: turnNo, reason: buildTurnEndReason('error', error) })
+    }
     publishMirrorStatus(ctx, mirrorAgent, 'idle')
     terminateChildProcess(child, { immediate: true })
     await persistence?.close?.()
@@ -5864,6 +6364,98 @@ export async function deleteAcpSession(ctx, rawChildId) {
   return { childId, removedLedger: Boolean(ledger), removedDirs }
 }
 
+let sessionLogRepairStarted = false
+
+/**
+ * Scan stored ACP child sessions on disk and repair any malformed `turn/end` reason
+ * payloads (e.g. bare `{ kind: 'aborted' }` without inner `reason: { kind: 'user' }` or
+ * `{ kind: 'error' }` without inner `error: { message, code }`).
+ *
+ * Without this repair, `dsh-client-ui-chat` throws `Cannot read properties of undefined (reading 'kind')`
+ * during event matching and the session chat view stays blank when reopened.
+ *
+ * Runs at most once per process, off the plugin-activation path, and never touches a log
+ * whose session is still live in this process (an open persistence handle holds a byte
+ * cursor, so rewriting the file underneath it would corrupt the next append).
+ */
+export function repairStoredSessionLogsOnDisk(ctx) {
+  if (sessionLogRepairStarted) return
+  sessionLogRepairStarted = true
+  const run = () => {
+    try { repairStoredSessionLogsNow(ctx) } catch {}
+  }
+  // Defer so plugin activation never blocks on decompressing every stored ACP log.
+  if (typeof setTimeout === 'function') setTimeout(run, 1500)
+  else run()
+}
+
+function repairStoredSessionLogsNow(ctx) {
+  const isLive = (childId) => {
+    if (activeRuns.has(childId) || startingRuns.has(childId)) return true
+    try {
+      return Boolean(ctx?.sessions?.get?.(childId))
+    } catch {
+      return true
+    }
+  }
+  const root = resolve(dshHomeRoot(), 'sessions')
+  if (!existsSync(root)) return
+  const MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+  for (const group of readdirSync(root)) {
+    const gdir = join(root, group)
+    let subs = []
+    try { subs = readdirSync(gdir) } catch { continue }
+    for (const d of subs) {
+      if (!d.startsWith('session-acp-')) continue
+      if (isLive(d)) continue
+      const file = join(gdir, d, 'session.v4.jsonl.zstd')
+      if (!existsSync(file)) continue
+      try {
+        const raw = readFileSync(file)
+        const offsets = []
+        let idx = 0
+        while ((idx = raw.indexOf(MAGIC, idx)) !== -1) { offsets.push(idx); idx += 4 }
+        if (offsets.length === 0) continue
+        const text = offsets.map((s, k) => zstdDecompressSync(raw.subarray(s, k + 1 < offsets.length ? offsets[k + 1] : raw.length)).toString('utf8')).join('')
+        const lines = text.split('\n').filter(Boolean)
+        let fileChanged = false
+        const newLines = lines.map((line, i) => {
+          if (i === 0) return line
+          try {
+            const ev = JSON.parse(line)
+            if (ev.type !== 'turn/end') return line
+            const reason = ev.data?.reason
+            if (reason?.kind === 'aborted' && !reason.reason) {
+              ev.data.reason = { kind: 'aborted', reason: { kind: 'user' } }
+            } else if (reason?.kind === 'error' && !reason.error) {
+              ev.data.reason = { kind: 'error', error: { message: 'error', code: 'UNKNOWN' } }
+            } else {
+              return line
+            }
+            fileChanged = true
+            return JSON.stringify(ev)
+          } catch {
+            return line
+          }
+        })
+        if (!fileChanged) continue
+        // Atomic replace: a crash mid-write must never truncate the user's history.
+        const tmp = `${file}.repair-${process.pid}.tmp`
+        try {
+          writeFileSync(tmp, zstdCompressSync(Buffer.from(newLines.join('\n') + '\n', 'utf8')))
+          renameSync(tmp, file)
+        } catch (writeErr) {
+          try { if (existsSync(tmp)) unlinkSync(tmp) } catch {}
+          throw writeErr
+        }
+        ctx?.logger?.info?.(`acp-hub: repaired malformed turn/end events in stored log: ${d}`)
+      } catch (e) {
+        ctx?.logger?.warn?.(`acp-hub: log repair check failed for ${d}: ${String(e?.message ?? e)}`)
+      }
+    }
+  }
+}
+
 /**
  * Give a brand-new standalone session one complete, renderable welcome turn.
  *
@@ -6067,6 +6659,8 @@ export async function handoffSessionToAcp(ctx, agentsMap, {
 }
 
 export function apply(ctx, config = {}) {
+  activeSettlement = normalizeSettlement(config)
+  repairStoredSessionLogsOnDisk(ctx)
   const settingsPath = hubSettingsPath()
   const seedAgents = {
     ...buildDefaultSeedAgents(),
@@ -6116,6 +6710,10 @@ export function apply(ctx, config = {}) {
       try { disp.cmd?.() } catch {}
     }
     perAgentDisposers.clear()
+    clearPendingBatches()
+    activeRunCwds.clear()
+    activeCwdRuns.clear()
+    overlappedRuns.clear()
     for (const [, run] of activeRuns) {
       try { run.cancel('plugin-disposed') } catch {}
     }
@@ -6141,6 +6739,19 @@ export function apply(ctx, config = {}) {
         prompt: { type: 'string', description: 'Complete task instructions (or follow-up prompt when resumeChildId is provided).' },
         resumeChildId: { type: 'string', description: 'Optional childId from a previous run of the same ACP agent ONLY when continuing the same work thread. Omit for fresh independent sessions; forbidden if the agent has allowResume=false.' },
         cwd: { type: 'string', description: 'Optional absolute working directory.' },
+        contextMode: {
+          type: 'string',
+          enum: ['none', 'compact'],
+          description: "Optional. 'compact' prepends a deterministic ContextBridge digest of the main session's plan, task state and key files so the child starts oriented. Omit (or 'none') for clean-slate isolation and unbiased review.",
+        },
+        batchId: {
+          type: 'string',
+          description: 'Optional fan-in group id. Children that share a batchId wake the parent ONCE with a single aggregated notice instead of one message each; the first result is held for batchWindowMs to collect the rest.',
+        },
+        batchWindowMs: {
+          type: 'number',
+          description: 'Optional hold window for batchId fan-in, in milliseconds (default 15000). Ignored without batchId.',
+        },
       },
     },
     output: makeActivationOutput('acp', 'ACP Agent', ''),
@@ -6161,7 +6772,27 @@ export function apply(ctx, config = {}) {
       const resumeChildId = typeof args?.resumeChildId === 'string' && args.resumeChildId.trim()
         ? args.resumeChildId.trim()
         : undefined
-      const started = await runAcp(parent, ctx, spec, task, key, 'delegate_acp', { cwd, resumeChildId, agentsMap })
+      const batchId = getSettlementPolicy().mode === 'enhanced' && typeof args?.batchId === 'string' && args.batchId.trim()
+        ? args.batchId.trim()
+        : ''
+      // Honour an explicit 0 (no hold) instead of letting `|| 15000` swallow it.
+      const rawWindowMs = Number(args?.batchWindowMs)
+      const batchWindowMs = Number.isFinite(rawWindowMs) ? Math.max(0, Math.trunc(rawWindowMs)) : 15000
+      if (batchId) registerBatchExpectation(batchId, batchWindowMs)
+      let started
+      try {
+        started = await runAcp(parent, ctx, spec, task, key, 'delegate_acp', {
+          cwd,
+          resumeChildId,
+          agentsMap,
+          batchId,
+          contextMode: args?.contextMode === 'compact' ? 'compact' : 'none',
+        })
+      } catch (startError) {
+        // A member that never started must not keep the batch waiting for it.
+        if (batchId) releaseBatchExpectation(batchId)
+        throw startError
+      }
       return {
         kind: 'activation',
         name: started.agentId || key,
@@ -6515,6 +7146,168 @@ export function apply(ctx, config = {}) {
       }
     },
   }), 'acp-hub: acp_checkpoints tool')
+
+  ctx.effect(() => ctx.tools.register({
+    name: 'acp_inspect',
+    description: 'Pull a structured digest of one ACP child session instead of trusting its closing message: run state, pending approval count, the recorded diff, a ContextBridge summary of what it actually did, and the spilled full report when the closing message was long. Use after a child finishes when the notice is not enough, or while it is still running.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['childId'],
+      properties: {
+        childId: { type: 'string', description: 'Target session-acp-* id (or unambiguous prefix).' },
+        sections: {
+          type: 'array',
+          description: 'Optional subset to include: status, diff, bridge, output. Defaults to every section.',
+          items: { type: 'string', enum: ['status', 'diff', 'bridge', 'output'] },
+        },
+        turn: { type: 'number', description: 'Optional turn for the diff/output sections; defaults to the latest recorded turn.' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          childId: { type: 'string' },
+          state: { type: 'string', description: 'running | blocked | idle' },
+          agentId: { type: 'string' },
+          label: { type: 'string' },
+          title: { type: 'string' },
+          model: { type: 'string' },
+          cwd: { type: 'string' },
+          turn: { type: 'number' },
+          pendingApproval: { type: 'number' },
+          lastStopReason: { type: 'string' },
+          lastTurnAt: { type: 'number' },
+          checkpointPending: { type: 'boolean' },
+          lastClosingDecision: { type: 'object' },
+          diff: { type: 'object' },
+          bridge: { type: 'string' },
+          outputPath: { type: 'string' },
+          outputText: { type: 'string' },
+          outputTruncated: { type: 'boolean' },
+        },
+      },
+      render: (_args, value) => {
+        const lines = [
+          `${value.label || value.agentId || 'ACP child'} ${value.childId}: ${value.state}`
+          + `${value.lastStopReason ? ` (last stop: ${value.lastStopReason})` : ''}`
+          + `${value.pendingApproval > 0 ? ` — ${value.pendingApproval} pending approval(s)` : ''}`,
+        ]
+        if (value.checkpointPending) lines.push('checkpoint: still committing this turn')
+        if (value.title) lines.push(`title: ${value.title}`)
+        if (value.lastClosingDecision) {
+          const decision = value.lastClosingDecision
+          lines.push(
+            `last settlement: busy=${decision.busy} fallback=${decision.fallback}`
+            + ` step=${decision.step} toolCalls=${decision.toolCallsInFinalStep}`
+            + ` turnToolWork=${decision.turnToolWork} textChars=${decision.textChars}`
+            + ` stop=${decision.stop}`,
+          )
+        }
+        if (value.diff?.stat) {
+          lines.push(`diff (turn ${value.diff.turn ?? value.turn}): ${value.diff.stat}`)
+          for (const file of (value.diff.files || []).slice(0, 8)) lines.push(`  ${file.status} ${file.path}`)
+        }
+        if (value.bridge) lines.push(value.bridge)
+        if (value.outputPath) {
+          lines.push(`full closing report: ${value.outputPath}${value.outputTruncated ? ' (preview below)' : ''}`)
+        }
+        if (value.outputText) lines.push(`--- closing report ---\n${value.outputText}`)
+        return text(lines.join('\n'))
+      },
+    },
+    isConcurrencySafe: () => true,
+    async execute(args) {
+      const ledger = lookupContinuationEntry(args?.childId)
+      if (!ledger) throw new Error(`未找到该 ACP 会话记录 "${args?.childId || ''}"`)
+      const childId = ledger.childId
+      const wanted = Array.isArray(args?.sections) && args.sections.length > 0
+        ? new Set(args.sections.map(section => String(section).toLowerCase()))
+        : new Set(['status', 'diff', 'bridge', 'output'])
+      const pending = pendingPermissions.get(childId)?.size ?? 0
+      const running = activeRuns.has(childId)
+      // Approval wins over "running": a child waiting on a decision is blocked, and that
+      // is the state the parent has to act on.
+      const state = pending > 0 ? 'blocked' : (running ? 'running' : 'idle')
+      const requestedTurn = Number(args?.turn)
+      const explicitTurn = Number.isFinite(requestedTurn) && requestedTurn > 0
+        ? Math.trunc(requestedTurn)
+        : 0
+      const lastTurn = explicitTurn || Number(ledger.turn) || 0
+      const diffs = (ledger.checkpointDiffs && typeof ledger.checkpointDiffs === 'object') ? ledger.checkpointDiffs : {}
+      // An explicitly requested turn must never fall back to another turn's diff.
+      const turnDiff = explicitTurn
+        ? (diffs[String(explicitTurn)] || null)
+        : (diffs[String(lastTurn)] || ledger.lastCheckpointDiff || null)
+      const out = {
+        childId,
+        state,
+        agentId: ledger.agentId || '',
+        label: ledger.label || '',
+        title: ledger.title || '',
+        model: ledger.model || '',
+        cwd: ledger.cwd || '',
+        turn: lastTurn,
+        pendingApproval: pending,
+        lastStopReason: ledger.lastStopReason || '',
+        lastTurnAt: Number(ledger.lastTurnAt) || 0,
+        checkpointPending: Boolean(ledger.checkpointPending),
+      }
+      if (ledger.lastClosingDecision && typeof ledger.lastClosingDecision === 'object') {
+        out.lastClosingDecision = ledger.lastClosingDecision
+      }
+      if (wanted.has('diff') && turnDiff) out.diff = turnDiff
+      if (wanted.has('bridge')) {
+        try {
+          let bridgeSource = ctx.sessions?.get?.(childId) || null
+          if (!bridgeSource) {
+            // Cold session (evicted, or the host restarted): read its log through the
+            // same helper handoff uses instead of reporting no summary at all.
+            const cold = await readSourceSessionForHandoff(ctx, childId)
+            if (Array.isArray(cold?.events) && cold.events.length > 0) bridgeSource = cold.events
+          }
+          if (bridgeSource) {
+            const built = buildContextBridge(bridgeSource, -1, 4000)
+            if (built?.hasContent) out.bridge = formatBridgeDigest(built.bridge, { maxTurns: 3 })
+          }
+        } catch {
+          // A missing or unreadable session log only costs the bridge section.
+        }
+      }
+      if (wanted.has('output')) {
+        const dir = resolveSessionTurnsDir(dshHomeRoot(), childId, { create: false })
+        let target = ''
+        if (dir) {
+          const direct = lastTurn > 0 ? join(dir, `turn-${lastTurn}-closing.md`) : ''
+          if (direct && existsSync(direct)) target = direct
+          // Only fall back to the latest spilled report when the caller did not pin a turn.
+          if (!target && !explicitTurn) {
+            try {
+              const spillFiles = readdirSync(dir)
+                .filter(name => /^turn-\d+-closing\.md$/.test(name))
+                .sort((a, b) => Number(a.match(/\d+/)?.[0] ?? 0) - Number(b.match(/\d+/)?.[0] ?? 0))
+              if (spillFiles.length > 0) target = join(dir, spillFiles[spillFiles.length - 1])
+            } catch {
+              target = ''
+            }
+          }
+        }
+        if (target && existsSync(target)) {
+          try {
+            const raw = readFileSync(target, 'utf8')
+            out.outputPath = target
+            out.outputText = raw.length > 8000 ? raw.slice(0, 8000) : raw
+            out.outputTruncated = raw.length > 8000
+          } catch {
+            // The report expired between listing and reading; the path stays useful.
+            out.outputPath = target
+          }
+        }
+      }
+      return out
+    },
+  }), 'acp-hub: acp_inspect tool')
 
   if (typeof ctx.commands?.register === 'function') {
     ctx.effect(() => ctx.commands.register({
@@ -7743,7 +8536,7 @@ export async function runHostContractSmokeTest() {
   st2.append('text', 'aborted cleanly')
   st2.finishAll()
   s2.append('step/end', { turn: 1, step: st2.step })
-  s2.append('turn/end', { turn: 1, reason: { kind: 'aborted' } })
+  s2.append('turn/end', { turn: 1, reason: buildTurnEndReason('aborted') })
   assertV4Invariants(s2.events)
 
   // 3. MiniMax SQLite usage normalization & no-double-count guard

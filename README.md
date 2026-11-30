@@ -25,6 +25,31 @@ Observable ACP (Agent Client Protocol) delegation hub for **DeepSeek Harness** (
 
 ---
 
+## Turn settlement & fan-in / 结算与扇入
+
+- **长报告落盘**：收尾文本超过 `spillThreshold`（默认 6000 字）时写入
+  `$DSH_HOME/sessions/<group>/<childId>/acp-turns/turn-<N>-closing.md`，通知里只保留预览、路径和 `[truncated]` 标记。落盘在子会话自己的目录里，删除会话时随目录回收，也不会污染工作区的 Git checkpoint。
+- **短回复兜底**：本轮跑过工具却只用一句话收尾时，自动附上一段 6 槽 ContextBridge 摘要（简单直答不会触发）。
+- **本轮 diff 无竞态**：结算通知会等待本轮 checkpoint 最多 `checkpointWaitMs`（默认 1500ms）；超时则标注 `checkpointPending`，绝不把上一轮的旧 diff 当成本轮结果发出去。
+- **并发写提醒**：同一工作区同时有多个子会话在跑时，通知里标注 diff 可能混入兄弟任务的改动。
+- **`batchId` 扇入**：共享 `batchId` 的子任务在全部到达或窗口到期时，只唤醒主会话一次，以单条聚合通知给出各子任务的状态、diff 与结论。
+
+```yaml
+- id: acp-hub
+  name: 'dsh-acp-hub'
+  config:
+    settlement:
+      mode: enhanced        # legacy 复刻 v0.6.2 行为
+      spillThreshold: 6000
+      previewChars: 2000
+      shortReplyChars: 240
+      checkpointWaitMs: 1500
+```
+
+新增按需深拉工具 **`acp_inspect`**：一个 `childId` 即可取回运行态、待审批数量、该轮 diff、ContextBridge 摘要与落盘的完整报告，`sections` 可选 `status` / `diff` / `bridge` / `output`。
+
+`delegate_acp` 新增可选参数：`contextMode: 'compact'`（把主会话的计划/任务状态/关键文件作为摘要注入子会话）、`batchId` 与 `batchWindowMs`。
+
 ## Supported ACP Agents / 支持的客户端预设
 
 | Agent ID | Name | Default Command Line | Notes |
@@ -63,7 +88,7 @@ npm install
 npm run test:contract
 ```
 
-`npm run test:contract` runs syntax checks (`node --check index.js && node --check client.js`) and executes `runHostContractSmokeTest()` covering DSH v4 parallel/straggler tool invariants, POSIX command-line round-trip parsing, multi-source YAML/JSON MCP discovery & credential redaction, ACP wire-format conversion, MiniMax SQLite normalization, decorative event resilience, and legacy config migration.
+`npm run test:contract` runs syntax checks (`node --check index.js && node --check client.js`) and executes `runHostContractSmokeTest()` covering DSH v4 parallel/straggler tool invariants, POSIX command-line round-trip parsing, multi-source YAML/JSON MCP discovery & credential redaction, ACP wire-format conversion, MiniMax SQLite normalization, decorative event resilience, and legacy config migration. It also runs `test/settlement-unit.mjs` (spill, bounded diff wait, stub fallback, batch fan-in), `test/settlement-bugs.mjs` (fan-in accounting, failure slots, window 0, cwd overlap/release), `test/inspect-smoke.mjs` (`acp_inspect` end to end against a seeded ledger), the activation and client smokes, and the regression suite.
 
 ---
 

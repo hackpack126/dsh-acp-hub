@@ -38,7 +38,7 @@ assert.deepEqual(
 
 // Every tool output schema must be an object schema with single-type properties.
 const toolRegistrations = [...code.matchAll(/name:\s*'(acp_[a-z_]+|delegate_acp|list_acp_agents|handoff_to_acp)'/g)]
-assert.ok(toolRegistrations.length >= 7, `expected >=7 registered tools, found ${toolRegistrations.length}`)
+assert.ok(toolRegistrations.length >= 8, `expected >=8 registered tools, found ${toolRegistrations.length}`)
 
 /* ------------------------------------------------------------------ */
 /* 2. Live apply() against a permissive mock context                   */
@@ -133,7 +133,12 @@ assert.equal(
 /* ------------------------------------------------------------------ */
 
 const toolNames = registered.tools.map(t => t.name)
-for (const required of ['delegate_acp', 'list_acp_agents', 'handoff_to_acp', 'acp_set_model', 'acp_hibernate', 'acp_checkpoints', 'acp_delete_session']) {
+const activationCounts = {
+  tools: registered.tools.length,
+  commands: registered.commands.length,
+  routes: registered.routes.length,
+}
+for (const required of ['delegate_acp', 'list_acp_agents', 'handoff_to_acp', 'acp_set_model', 'acp_hibernate', 'acp_checkpoints', 'acp_delete_session', 'acp_inspect']) {
   assert.ok(toolNames.includes(required), `tool "${required}" must register (got: ${toolNames.join(', ')})`)
 }
 
@@ -141,6 +146,38 @@ for (const tool of registered.tools) {
   assert.equal(tool.parameters?.type, 'object', `tool "${tool.name}" parameters must be an object schema`)
   assert.equal(typeof tool.execute, 'function', `tool "${tool.name}" must expose execute()`)
 }
+
+/* --- settlement / fan-in wiring must survive activation --------------- */
+
+const delegateTool = registered.tools.find(t => t.name === 'delegate_acp')
+const delegateProps = delegateTool?.parameters?.properties ?? {}
+assert.deepEqual(
+  delegateProps.contextMode?.enum,
+  ['none', 'compact'],
+  'delegate_acp must expose contextMode with the two supported modes',
+)
+assert.equal(delegateProps.batchId?.type, 'string', 'delegate_acp must expose batchId for fan-in')
+assert.equal(delegateProps.batchWindowMs?.type, 'number', 'delegate_acp must expose batchWindowMs')
+
+const inspectTool = registered.tools.find(t => t.name === 'acp_inspect')
+assert.deepEqual(inspectTool?.parameters?.required, ['childId'], 'acp_inspect must require childId')
+const sectionEnum = inspectTool?.parameters?.properties?.sections?.items?.enum
+assert.deepEqual(sectionEnum, ['status', 'diff', 'bridge', 'output'], 'acp_inspect sections enum drifted')
+assert.equal(
+  typeof inspectTool?.output?.render,
+  'function',
+  'acp_inspect must render a human-readable digest',
+)
+
+// `legacy` must stay a legal configuration: a throw here would disable the bundle.
+let legacyApplyError = null
+try {
+  const dispose = mod.apply(ctx, { settlement: { mode: 'legacy' } })
+  if (typeof dispose === 'function') dispose()
+} catch (error) {
+  legacyApplyError = error
+}
+assert.equal(legacyApplyError, null, `apply({settlement:{mode:'legacy'}}) must not throw: ${String(legacyApplyError?.message ?? legacyApplyError)}`)
 
 assert.ok(registered.commands.length >= 1, 'at least one slash command must register')
 assert.ok(registered.routes.length >= 15, `expected >=15 HTTP routes, got ${registered.routes.length}`)
@@ -176,6 +213,6 @@ assert.ok(
 )
 
 console.log(
-  `ACTIVATION_SMOKE_OK: tools=${registered.tools.length}, commands=${registered.commands.length}, `
-  + `routes=${registered.routes.length}, schemaTypeArrays=${typeArrays.length}`,
+  `ACTIVATION_SMOKE_OK: tools=${activationCounts.tools}, commands=${activationCounts.commands}, `
+  + `routes=${activationCounts.routes}, schemaTypeArrays=${typeArrays.length}`,
 )
