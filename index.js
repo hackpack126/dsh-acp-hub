@@ -1,5 +1,5 @@
 /**
- * dsh-acp-hub v0.6.0
+ * dsh-acp-hub v0.6.3
  *
  * Observable ACP delegation hub for DeepSeek Harness:
  * - Configurable same-session continuation (`allowResume`: strict clean-slate isolation when off;
