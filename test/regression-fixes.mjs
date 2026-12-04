@@ -322,7 +322,35 @@ try {
     else process.env.DSH_HOME = prevDshHome
   }
 
-  console.log('REGRESSION_FIXES_OK: all 10 suites passed')
+  /* ------------------------------------------------------------------ */
+  /* 11. soft delete keeps the projection cache in trash; restore returns it */
+  /* ------------------------------------------------------------------ */
+  const prevHome2 = process.env.DSH_HOME
+  const trashHome = join(tmpRoot, 'dsh-home-trash')
+  const trashChild = 'session-acp-trash-rt'
+  const trashSessDir = join(trashHome, 'sessions', 'grp', trashChild)
+  mkdirSync(trashSessDir, { recursive: true })
+  writeFileSync(join(trashSessDir, 'events.jsonl'), '{}\n', 'utf8')
+  const trashProjDir = join(trashHome, 'storages', 'session_projcache', 'sessions')
+  mkdirSync(trashProjDir, { recursive: true })
+  const trashProjFile = join(trashProjDir, `${trashChild}.json`)
+  writeFileSync(trashProjFile, '{"version":7}\n', 'utf8')
+  process.env.DSH_HOME = trashHome
+  try {
+    const del = await indexMod.deleteAcpSession(stubCtx, trashChild)
+    assert.equal(del.trashed, true, 'a session with a persisted directory must be soft-deleted')
+    assert.equal(existsSync(trashProjFile), false, 'the live projection cache record must leave the session list')
+    const stashed = join(trashHome, 'acp-trash', del.trashId, 'projcache.json')
+    assert.equal(existsSync(stashed), true, 'the projection cache record must be kept inside the trash entry')
+    await indexMod.restoreTrashedAcpSession(stubCtx, del.trashId)
+    assert.equal(existsSync(trashProjFile), true, 'restore must put the projection cache record back')
+    assert.equal(existsSync(trashSessDir), true, 'restore must put the session directory back')
+  } finally {
+    if (prevHome2 === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome2
+  }
+
+  console.log('REGRESSION_FIXES_OK: all 11 suites passed')
 } finally {
   try { rmSync(tmpRoot, { recursive: true, force: true }) } catch {}
 }

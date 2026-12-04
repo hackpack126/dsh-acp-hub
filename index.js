@@ -1,5 +1,5 @@
 /**
- * dsh-acp-hub v0.6.3
+ * dsh-acp-hub v0.7.1
  *
  * Observable ACP delegation hub for DeepSeek Harness:
  * - Configurable same-session continuation (`allowResume`: strict clean-slate isolation when off;
@@ -6727,6 +6727,19 @@ function acpTrashRoot() {
   return resolve(dshHomeRoot(), 'acp-trash')
 }
 
+/** Move a single file, falling back to copy+delete across volumes / while a handle is open. */
+function moveFileSafe(src, dest) {
+  mkdirSync(dirname(dest), { recursive: true })
+  try {
+    renameSync(src, dest)
+    return
+  } catch (err) {
+    if (!['EXDEV', 'EPERM', 'EBUSY', 'EACCES'].includes(String(err?.code || ''))) throw err
+  }
+  copyFileSync(src, dest)
+  try { rmSync(src, { force: true }) } catch {}
+}
+
 /**
  * Move a directory, falling back to copy+delete across volumes / while a handle is open.
  *
@@ -6872,13 +6885,20 @@ export async function deleteAcpSession(ctx, rawChildId, { permanent = false } = 
     trashed = true
   }
 
-  // Drop the projection cache too: a stale entry keeps the deleted session visible
-  // to the session list and makes the parent's subagent card point at nothing.
+  // The projection cache must follow the session's fate. A stale record keeps a deleted
+  // session visible in the list, but a soft-deleted session must KEEP its record: the cache
+  // never refolds from the log on its own, so restoring from `acp-trash` without it would
+  // lose the cached title/statistics until the session next commits events.
   try {
     const projRoot = resolve(dshHomeRoot(), 'storages', 'session_projcache', 'sessions')
     const projFile = resolve(projRoot, `${childId}.json`)
     if (projFile.startsWith(`${projRoot}${sep}`) && basename(projFile) === `${childId}.json` && existsSync(projFile)) {
-      rmSync(projFile, { force: true })
+      const trashEntryDir = trashed && trashId ? resolve(acpTrashRoot(), trashId) : ''
+      if (trashEntryDir && existsSync(trashEntryDir)) {
+        moveFileSafe(projFile, join(trashEntryDir, 'projcache.json'))
+      } else {
+        rmSync(projFile, { force: true })
+      }
     }
   } catch {}
 
@@ -6983,6 +7003,18 @@ export async function restoreTrashedAcpSession(ctx, rawTrashId) {
     atomicWriteJson(hubSessionsPath(), { sessions })
   }
   deletedSessionIds.delete(childId)
+  // Put the projection-cache record back (see deleteAcpSession): without it the restored
+  // session has no cached title/statistics until it next commits events.
+  try {
+    const stashed = join(entryDir, 'projcache.json')
+    if (existsSync(stashed)) {
+      const projRoot = resolve(dshHomeRoot(), 'storages', 'session_projcache', 'sessions')
+      const projFile = resolve(projRoot, `${childId}.json`)
+      if (projFile.startsWith(`${projRoot}${sep}`) && basename(projFile) === `${childId}.json` && !existsSync(projFile)) {
+        moveFileSafe(stashed, projFile)
+      }
+    }
+  } catch {}
   try { rmSync(entryDir, { recursive: true, force: true }) } catch {}
   emitHubEvent('session-restored', { childId, trashId })
   return { childId, trashId, restoredDirs, restoredLedger: Boolean(meta.ledger) }
@@ -7903,6 +7935,8 @@ export async function handoffAcpToDsh(ctx, {
     if (createdSession) {
       try { await ctx?.sessions?.flush?.(createdSession) } catch {}
     }
+    // Attach only after the session header is durable (same ordering rule as handoffSessionToAcp).
+    await ensureWorkspaceProject(ctx, repoCwd, newSessionId)
     return {
       mode: 'created',
       targetSessionId: createdAgent?.id || newSessionId,
