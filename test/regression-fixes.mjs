@@ -282,7 +282,47 @@ try {
   assert.equal(second.toolViews.length, first.toolViews.length, 'reload after dispose must re-register all tool.call.toolview slots')
   second.dispose()
 
-  console.log('REGRESSION_FIXES_OK: all 9 suites passed')
+  /* ------------------------------------------------------------------ */
+  /* 10. workspace attach guard & projected-cache cleanup on delete     */
+  /* ------------------------------------------------------------------ */
+  const attachedIds = []
+  const mockWsCtx = {
+    get(key) {
+      if (key === 'workspaceRegistry') {
+        return {
+          archivedSessionIds: ['session-acp-archived'],
+          async create() {
+            return {
+              sessionIds: ['session-acp-already'],
+              async attachSession(id) { attachedIds.push(id) },
+            }
+          },
+        }
+      }
+      return null
+    },
+  }
+  await indexMod.ensureWorkspaceProject(mockWsCtx, tmpRoot, 'session-acp-archived')
+  await indexMod.ensureWorkspaceProject(mockWsCtx, tmpRoot, 'session-acp-already')
+  await indexMod.ensureWorkspaceProject(mockWsCtx, tmpRoot, 'session-acp-missing')
+  assert.deepEqual(attachedIds, ['session-acp-missing'], 'must skip archived and already-attached sessions')
+
+  const prevDshHome = process.env.DSH_HOME
+  const fakeHome = join(tmpRoot, 'dsh-home-proj')
+  const fakeProjDir = join(fakeHome, 'storages', 'session_projcache', 'sessions')
+  mkdirSync(fakeProjDir, { recursive: true })
+  const fakeProjFile = join(fakeProjDir, 'session-acp-del-cache.json')
+  writeFileSync(fakeProjFile, '{"version":7}\n', 'utf8')
+  process.env.DSH_HOME = fakeHome
+  try {
+    await indexMod.deleteAcpSession(stubCtx, 'session-acp-del-cache')
+    assert.equal(existsSync(fakeProjFile), false, 'deleteAcpSession must remove the stale projcache json')
+  } finally {
+    if (prevDshHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevDshHome
+  }
+
+  console.log('REGRESSION_FIXES_OK: all 10 suites passed')
 } finally {
   try { rmSync(tmpRoot, { recursive: true, force: true }) } catch {}
 }

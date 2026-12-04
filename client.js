@@ -6213,11 +6213,19 @@ window.__ModuleLoader__.load({
         setDraftHandoffText('')
       }, [sid])
 
-      const openSession = (targetId, parentId = '', standalone = true) => {
+      const openSession = (targetId, parentId = '', standalone = undefined) => {
         const workspace = runtimeCtx?.get?.('uiWorkspace')
         const sessionsSvc = runtimeCtx?.get?.('sessions')
-        const target = (parentId && !standalone)
-          ? { parentSessionId: parentId, childSessionId: targetId, mode: 'one-shot' }
+        if (!targetId) return
+        // Fall back to the cached live entry: a bare id opens a subagent session through the
+        // wrong address and DSH rejects it with `session/agent-busy`.
+        const cached = hubLiveStore.getSession(targetId) || sessionInfoCache.get(targetId) || null
+        const resolvedParent = parentId || cached?.parentSessionId || ''
+        const isStandalone = standalone !== undefined
+          ? Boolean(standalone)
+          : (cached ? Boolean(cached.standalone) : !resolvedParent)
+        const target = (resolvedParent && !isStandalone)
+          ? { parentSessionId: resolvedParent, childSessionId: targetId, mode: 'one-shot' }
           : targetId
         void openHostSession(workspace, sessionsSvc, target)
       }

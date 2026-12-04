@@ -17,6 +17,7 @@
 import { execFile, execFileSync, spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { validateHeaderName, validateHeaderValue } from 'node:http'
+import { createRequire } from 'node:module'
 import { createConnection } from 'node:net'
 import {
   accessSync,
@@ -2726,8 +2727,35 @@ export function normalizeDisjointUsage(reported, context) {
   return undefined
 }
 
+let cachedNodeSqlite = undefined
+function loadNodeSqlite() {
+  if (cachedNodeSqlite !== undefined) return cachedNodeSqlite
+  try {
+    const req = createRequire(import.meta.url)
+    const mod = req('node:sqlite')
+    cachedNodeSqlite = typeof mod?.DatabaseSync === 'function' ? mod : null
+  } catch {
+    cachedNodeSqlite = null
+  }
+  return cachedNodeSqlite
+}
+
 function querySqliteRows(dbPath, sql) {
   if (!dbPath || !existsSync(dbPath)) return null
+  // Prefer the in-process binding: /usr/bin/sqlite3 never exists on Windows.
+  const sqlite = loadNodeSqlite()
+  if (sqlite) {
+    let db
+    try {
+      db = new sqlite.DatabaseSync(dbPath, { readOnly: true })
+      const rows = db.prepare(sql).all()
+      return Array.isArray(rows) ? rows : []
+    } catch {
+      // Fall through to the CLI binary when the binding refuses this database.
+    } finally {
+      try { db?.close?.() } catch {}
+    }
+  }
   if (process.platform === 'win32' && !existsSync('/usr/bin/sqlite3')) return null
   try {
     const out = execFileSync('/usr/bin/sqlite3', ['-readonly', '-json', dbPath, sql], {
@@ -6844,6 +6872,16 @@ export async function deleteAcpSession(ctx, rawChildId, { permanent = false } = 
     trashed = true
   }
 
+  // Drop the projection cache too: a stale entry keeps the deleted session visible
+  // to the session list and makes the parent's subagent card point at nothing.
+  try {
+    const projRoot = resolve(dshHomeRoot(), 'storages', 'session_projcache', 'sessions')
+    const projFile = resolve(projRoot, `${childId}.json`)
+    if (projFile.startsWith(`${projRoot}${sep}`) && basename(projFile) === `${childId}.json` && existsSync(projFile)) {
+      rmSync(projFile, { force: true })
+    }
+  } catch {}
+
   emitHubEvent('session-deleted', { childId, trashed, trashId })
   return { childId, trashed, trashId, removedLedger: Boolean(savedLedger), removedDirs }
 }
@@ -7456,12 +7494,19 @@ export function repairStoredSessionLogsNow(ctx, { force = false } = {}) {
 /** Make sure the session's directory is a registered Workspace project, so DSH's
  *  sidebar/main view treats the new session as a first-class project session instead
  *  of an orphan it renders as an empty page. */
-export async function ensureWorkspaceProject(ctx, cwd) {
+export async function ensureWorkspaceProject(ctx, cwd, attachSessionId = '') {
   if (!cwd || typeof cwd !== 'string') return null
   try {
     const registry = ctx?.get?.('workspaceRegistry')
     if (registry && typeof registry.create === 'function') {
       const project = await registry.create(cwd)
+      if (project && attachSessionId && typeof project.attachSession === 'function') {
+        const archived = Array.isArray(registry.archivedSessionIds) && registry.archivedSessionIds.includes(attachSessionId)
+        const attached = Array.isArray(project.sessionIds) && project.sessionIds.includes(attachSessionId)
+        if (!archived && !attached) {
+          try { await project.attachSession(attachSessionId) } catch {}
+        }
+      }
       return project ?? null
     }
   } catch (error) {
@@ -7594,7 +7639,6 @@ export async function handoffSessionToAcp(ctx, agentsMap, {
   const normalizedLocation = location === 'ad-hoc' ? 'ad-hoc' : 'project'
   const childId = `session-acp-${randomUUID()}`
 
-  if (normalizedLocation === 'project') await ensureWorkspaceProject(ctx, cwd)
   const agentPreset = await resolveDefaultAgentPresetId(ctx)
   const acquired = await acquireChildSession(ctx, childId, false, {
     cwd,
@@ -7605,6 +7649,8 @@ export async function handoffSessionToAcp(ctx, agentsMap, {
   setSessionTitle(ctx, acquired.childSession, sessionTitle)
   try { await ctx.sessions?.flush?.(acquired.childSession) } catch {}
   await acquired.persistence?.close?.()
+  // Attach only after the header is durable, otherwise the workspace cannot validate its cwd.
+  if (normalizedLocation === 'project') await ensureWorkspaceProject(ctx, cwd, childId)
 
   recordContinuationEntry(childId, {
     remoteSessionId: '',
@@ -9079,7 +9125,6 @@ export function apply(ctx, config = {}) {
         // (临时会话) deliberately stay outside any project — usable for one-off runs.
         const location = body?.location === 'ad-hoc' ? 'ad-hoc' : 'project'
         try {
-          if (location === 'project') await ensureWorkspaceProject(ctx, cwd)
           const agentPreset = await resolveDefaultAgentPresetId(ctx)
           // No synthetic events here. A hand-written welcome turn is not accepted by the
           // DSH projection (the transcript renders the seeded user line but no assistant
@@ -9092,6 +9137,8 @@ export function apply(ctx, config = {}) {
             ...(agentPreset ? { agentPreset } : {}),
           }, 0)
           await acquired.persistence?.close?.()
+          // Attach only after the header is durable, otherwise the workspace cannot validate its cwd.
+          if (location === 'project') await ensureWorkspaceProject(ctx, cwd, childId)
           recordContinuationEntry(childId, {
             remoteSessionId: '',
             remoteSessions: {},
