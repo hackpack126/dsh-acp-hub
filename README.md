@@ -72,7 +72,7 @@ You can also add any custom ACP-compatible command line directly from the **ACP 
 Install from GitHub using DeepSeek Harness CLI (`dsh`):
 
 ```sh
-dsh plugin add github:Liang-HZ/dsh-acp-hub
+dsh plugin add github:hackpack126/dsh-acp-hub
 ```
 
 Or add the repository URL in **DSH Settings → Plugins**. Restart DeepSeek Harness (or reload the desktop profile) after installing, then open **ACP Hub** from the sidebar panel list to add and enable agents.

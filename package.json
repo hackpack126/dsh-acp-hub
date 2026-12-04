@@ -16,11 +16,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Liang-HZ/dsh-acp-hub.git"
+    "url": "git+https://github.com/hackpack126/dsh-acp-hub.git"
   },
-  "homepage": "https://github.com/Liang-HZ/dsh-acp-hub#readme",
+  "homepage": "https://github.com/hackpack126/dsh-acp-hub#readme",
   "bugs": {
-    "url": "https://github.com/Liang-HZ/dsh-acp-hub/issues"
+    "url": "https://github.com/hackpack126/dsh-acp-hub/issues"
   },
   "icon": "./icon.svg",
   "main": "./index.js",
