@@ -22,6 +22,7 @@ import {
   accessSync,
   constants as fsConstants,
   copyFileSync,
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -37,11 +38,16 @@ import {
 import { homedir, tmpdir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { Readable, Writable } from 'node:stream'
-import { zstdCompressSync, zstdDecompressSync } from 'node:zlib'
+import { constants as zlibConstants, zstdCompressSync, zstdDecompressSync } from 'node:zlib'
 import { client as createAcpClientApp, methods, ndJsonStream, PROTOCOL_VERSION } from '@agentclientprotocol/sdk'
 import { buildContextBridge, clipText, extractTextFromContent, formatContextBridgePrefix } from './lib/context-bridge.js'
 import { createCheckpointService, runGitSync } from './lib/checkpoints.js'
-import { syncDesktopModelsToAcpProfile as syncDesktopModelsToAcpProfileImpl } from './lib/profile-sync.js'
+import { createWorktreeService } from './lib/worktree.js'
+import {
+  syncDesktopModelsToAcpProfile as syncDesktopModelsToAcpProfileImpl,
+  syncSubagentAllowedModelsInPatch,
+  watchDesktopModelsSync,
+} from './lib/profile-sync.js'
 import { createQuotaService, parseAntigravityQuotaOutput } from './lib/quota.js'
 import {
   SETTLEMENT_DEFAULTS,
@@ -54,7 +60,13 @@ import {
   spillClosingReport,
   withDeadline,
 } from './lib/settlement.js'
-import { closeAllSseSubscribers, deriveSessionTitleFromPrompt, emitHubEvent, subscribeHubEvents } from './lib/sse-hub.js'
+import {
+  closeAllSseSubscribers,
+  deriveSessionTitleFromPrompt,
+  emitHubEvent,
+  isBoilerplateSessionTitle,
+  subscribeHubEvents,
+} from './lib/sse-hub.js'
 
 export {
   buildContextBridge,
@@ -63,6 +75,7 @@ export {
   emitHubEvent,
   closeAllSseSubscribers,
   deriveSessionTitleFromPrompt,
+  isBoilerplateSessionTitle,
   parseAntigravityQuotaOutput,
   createQuotaService,
 }
@@ -281,7 +294,7 @@ const MINIMAX_SESSION_ID_RE = /^mvs_[A-Za-z0-9_-]+$/
 const RESERVED_TOOL_NAMES = new Set([
   'read', 'write', 'edit', 'bash', 'glob', 'grep', 'subagent', 'subagent_fork',
   'delegate_acp', 'list_acp_agents', 'acp_set_model', 'acp_delete_session', 'acp_hibernate',
-  'acp_checkpoints', 'acp_inspect', 'handoff_to_acp', 'acp-stop', 'acp-handoff',
+  'acp_checkpoints', 'acp_inspect', 'handoff_to_acp', 'handoff_from_acp', 'acp-stop', 'acp-handoff',
   'list_roster_agents', 'delegate_to_roster_agent',
 ])
 const MAX_STORED_SESSIONS = 300
@@ -3237,7 +3250,7 @@ export class AcpMirrorStream {
     this.closeBlock()
   }
 
-  settle(explicitUsage = undefined, explicitRoute = undefined, { isFinal = false } = {}) {
+  settle(explicitUsage = undefined, explicitRoute = undefined, { isFinal = false, interrupted = false } = {}) {
     this.closeBlock()
     if (!this.attempt) return
     if (this.blocks.length > 0) {
@@ -3278,6 +3291,7 @@ export class AcpMirrorStream {
           source: this.buildRoute(stepRoute),
         },
         ...(stepUsage !== undefined ? { usage: stepUsage } : {}),
+        ...(interrupted ? { interrupted: true } : {}),
         stream: this.attempt.records,
       }, { surfaceOp: 'append' }).seq
       this.stepSettled = true
@@ -3325,15 +3339,15 @@ export class AcpMirrorStream {
     this.session.append('step/start', { turn: this.turn, step: this.step })
   }
 
-  finishAll(finalUsage = undefined, finalRoute = undefined) {
+  finishAll(finalUsage = undefined, finalRoute = undefined, { interrupted = false } = {}) {
     if (this.attempt && this.blocks.length > 0) {
-      this.settle(finalUsage, finalRoute, { isFinal: true })
+      this.settle(finalUsage, finalRoute, { isFinal: true, interrupted })
       this.settled = true
       return
     }
     if (this.attempt) {
       // Empty attempt with 0 blocks -> abandon stream frame first
-      this.settle(undefined, undefined, { isFinal: true })
+      this.settle(undefined, undefined, { isFinal: true, interrupted })
     }
     if (this.stepSettled) {
       // Never emit a trailing empty-content assistant/message step: DSH latestAnswer()
@@ -3342,7 +3356,7 @@ export class AcpMirrorStream {
       return
     }
     // Current step is open (`stepSettled === false`) with 0 blocks:
-    if (finalUsage !== undefined || this.step > 1 || this.zcodeRowsConsumed > 0) {
+    if (finalUsage !== undefined || this.step > 1 || this.zcodeRowsConsumed > 0 || interrupted) {
       const formatted = finalUsage !== undefined
         ? this.formatStepUsage(finalUsage, { isFinal: true })
         : this.formatStepUsage({ inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, totalTokens: 0 }, { isFinal: true })
@@ -3356,6 +3370,7 @@ export class AcpMirrorStream {
           source: this.buildRoute(finalRoute),
         },
         ...(formatted !== undefined ? { usage: formatted } : {}),
+        ...(interrupted ? { interrupted: true } : {}),
         stream: [],
       }, { surfaceOp: 'append' })
       this.stepSettled = true
@@ -4192,6 +4207,61 @@ export function batchIdShort(batchId) {
   return value.length <= 16 ? value : `${value.slice(0, 15)}…`
 }
 
+/**
+ * Extract the latest meaningful `session/title` from a DSH event log.
+ * DSH v4 stores titles as `session/title` events rather than in `header.title`.
+ */
+export function extractLatestSessionTitle(events) {
+  if (!Array.isArray(events) || events.length === 0) return ''
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i]
+    if (ev?.type !== 'session/title') continue
+    const t = String(ev?.data?.title ?? ev?.payload?.title ?? '').trim()
+    if (t && !isBoilerplateSessionTitle(t)) return t
+  }
+  return ''
+}
+
+/**
+ * Short display prefix for an ACP engine so titles stay scannable in narrow sidebars.
+ */
+function shortEngineLabel(label) {
+  const s = String(label ?? '').trim()
+  if (!s) return 'ACP'
+  if (/^google\s+antigravity$/i.test(s)) return 'Antigravity'
+  return s
+}
+
+/**
+ * Compose a distinct title for a handoff standalone ACP session:
+ * `<engine> · <topic>` where topic prefers userPrompt -> sourceTitle -> first real user turn.
+ */
+export function buildHandoffSessionTitle({
+  label = 'ACP',
+  userPrompt = '',
+  sourceTitle = '',
+  firstRealUserText = '',
+  maxChars = 48,
+} = {}) {
+  const engine = shortEngineLabel(label)
+  const rawTopic = [userPrompt, sourceTitle, firstRealUserText]
+    .map(v => deriveSessionTitleFromPrompt(v, ''))
+    .find(v => v && !isBoilerplateSessionTitle(v)) || ''
+  if (!rawTopic) return `${engine} 接力会话`
+  // Avoid duplicating engine prefix if topic already starts with it.
+  const sep = ' · '
+  if (rawTopic.toLowerCase().startsWith(`${engine.toLowerCase()}${sep}`)) {
+    const chars = Array.from(rawTopic)
+    return chars.length <= maxChars ? rawTopic : `${chars.slice(0, maxChars - 1).join('').trimEnd()}…`
+  }
+  const budget = Math.max(8, maxChars - Array.from(engine).length - sep.length)
+  const topicChars = Array.from(rawTopic)
+  const clipped = topicChars.length <= budget
+    ? rawTopic
+    : `${topicChars.slice(0, budget - 1).join('').trimEnd()}…`
+  return `${engine}${sep}${clipped}`
+}
+
 export function applySessionAutoTitle(ctx, session, rawPrompt, fallbackTitle = 'ACP 会话') {
   if (!session) return ''
   const title = deriveSessionTitleFromPrompt(rawPrompt, fallbackTitle)
@@ -4379,14 +4449,52 @@ export function resolvePendingPermission(childId, { optionId = '', outcome = 'se
  * Probe env overrides, PATH, the workspace-local mingit shipped with DSH, then the usual
  * install locations.
  */
+/**
+ * If `cwd` lives inside a detached git worktree (e.g. `$DSH_HOME/acp-worktrees/<id>`),
+ * read its `.git` pointer file (`gitdir: <repoRoot>/.git/worktrees/<name>`) to locate the
+ * owning repo root so workspace-bundled mingit can still be discovered for checkpoints,
+ * diffs, and rollbacks inside isolated worktrees.
+ */
+function resolveWorktreeOwnerRepoRoot(cwd) {
+  if (!cwd) return ''
+  let dir = cwd
+  for (let i = 0; i < 6; i += 1) {
+    const dotGit = join(dir, '.git')
+    try {
+      if (existsSync(dotGit) && statSync(dotGit).isFile()) {
+        const raw = readFileSync(dotGit, 'utf8')
+        const m = /^\s*gitdir:\s*(.+?)\s*$/mi.exec(raw)
+        if (m) {
+          const gitdir = isAbsolute(m[1]) ? m[1] : resolve(dir, m[1])
+          // `<repoRoot>/.git/worktrees/<name>` -> `<repoRoot>`
+          const normalized = gitdir.replace(/\\/g, '/')
+          const idx = normalized.lastIndexOf('/.git/worktrees/')
+          if (idx > 0) return resolve(normalized.slice(0, idx))
+        }
+        return ''
+      }
+    } catch {}
+    const parent = dirname(dir)
+    if (!parent || parent === dir) break
+    dir = parent
+  }
+  return ''
+}
+
 export function resolveGitBinary(cwd = '') {
   const envGit = (process.env.DSH_ACP_GIT || process.env.DSH_GIT || '').trim()
   if (envGit && isExecutableFile(envGit)) return envGit
   const onPath = resolveExecutable('git')
   if (onPath) return onPath
   const candidates = []
+  const searchRoots = []
   if (cwd) {
-    let dir = cwd
+    searchRoots.push(cwd)
+    const ownerRepo = resolveWorktreeOwnerRepoRoot(cwd)
+    if (ownerRepo && ownerRepo !== cwd) searchRoots.push(ownerRepo)
+  }
+  for (const root of searchRoots) {
+    let dir = root
     for (let i = 0; i < 4; i += 1) {
       candidates.push(join(dir, 'tools', 'git', 'mingit', 'cmd', 'git.exe'))
       candidates.push(join(dir, 'tools', 'git', 'cmd', 'git.exe'))
@@ -4437,6 +4545,14 @@ export function noteGitUnavailable(ctx, cwd) {
 }
 
 const checkpointService = createCheckpointService(resolveGitBinary, recordCheckpointDiagnostic)
+const worktreeService = createWorktreeService(resolveGitBinary, dshHomeRoot)
+
+export const {
+  worktreesBaseDir,
+  createChildWorktree,
+  removeChildWorktree,
+  summarizeWorktreeStatus,
+} = worktreeService
 export const captureGitCheckpoint = checkpointService.captureGitCheckpoint
 export const captureGitCheckpointAsync = checkpointService.captureGitCheckpointAsync
 export const summarizeGitCheckpointDiff = checkpointService.summarizeGitCheckpointDiff
@@ -4446,8 +4562,72 @@ export const restoreGitCheckpointAsync = checkpointService.restoreGitCheckpointA
 
 const quotaService = createQuotaService()
 
-export function syncDesktopModelsToAcpProfile(homeDir = null) {
-  return syncDesktopModelsToAcpProfileImpl(homeDir, () => modelCatalogCache.clear())
+function invalidateDshAcpModels(reason = 'profile-sync') {
+  modelCatalogCache.clear()
+  for (const [cid, warm] of Array.from(warmSessions.entries())) {
+    if (warm?.agentId !== 'dsh-acp') continue
+    if (activeRuns.has(cid)) {
+      warm.profileStale = true
+    } else {
+      void hibernateWarmSession(cid, `dsh-models-${reason}`)
+    }
+  }
+  emitHubEvent('catalog-invalidated', {
+    agentId: 'dsh-acp',
+    reason,
+    ts: Date.now(),
+  })
+}
+
+export function syncDesktopModelsToAcpProfile(homeDir = null, { reason = 'profile-sync' } = {}) {
+  return syncDesktopModelsToAcpProfileImpl(homeDir, () => {
+    modelCatalogCache.clear()
+    // Only touch live warm sessions / SSE subscribers when syncing the real active DSH_HOME.
+    if (!homeDir) invalidateDshAcpModels(reason)
+  })
+}
+
+let subagentSyncInflight = null
+export async function syncSubagentAllowedModelsFromHost(ctx, { homeDir = null, reason = 'auto' } = {}) {
+  const llm = ctx?.get?.('llm')
+  if (!llm || typeof llm.listProviders !== 'function' || typeof llm.listModels !== 'function') {
+    return { synced: false, changed: false, reason: 'llm service unavailable' }
+  }
+  const run = async () => {
+    let providers = []
+    try { providers = llm.listProviders() || [] } catch { return { synced: false, changed: false } }
+    if (!Array.isArray(providers) || providers.length === 0) return { synced: false, changed: false }
+    const keepProviders = []
+    const routeGroups = await Promise.all(providers.map(async (p) => {
+      if (!p?.id) return []
+      let models
+      try {
+        models = await llm.listModels(p.id)
+      } catch {
+        keepProviders.push(String(p.id))
+        return []
+      }
+      if (!Array.isArray(models) || models.length === 0) {
+        // Provider exists but could not enumerate models right now (offline plugin, expired
+        // credentials, transient upstream error): never let it delete its whitelist entries.
+        keepProviders.push(String(p.id))
+        return []
+      }
+      return models.filter(m => m?.id).map(m => ({ provider: String(p.id), model: String(m.id) }))
+    }))
+    const routes = routeGroups.flat()
+    if (routes.length === 0) return { synced: false, changed: false }
+    const res = syncSubagentAllowedModelsInPatch(homeDir, routes, { keepProviders })
+    if (res.changed) {
+      ctx?.logger?.info?.(`acp-hub: auto-synced subagent allowedModels (${reason}; total=${res.total}, +${res.added}/-${res.removed}, preserved=${res.preserved ?? 0})`)
+    }
+    return res
+  }
+  if (homeDir) return await run()
+  if (subagentSyncInflight) return await subagentSyncInflight
+  const p = run().finally(() => { if (subagentSyncInflight === p) subagentSyncInflight = null })
+  subagentSyncInflight = p
+  return await p
 }
 
 function terminateChildProcess(child, { immediate = false } = {}) {
@@ -4616,7 +4796,26 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
     ?? (priorRecord?.parentSessionId ? ctx.sessions.get?.(priorRecord.parentSessionId) : undefined)
   const parentSessionId = parentSession?.id ?? priorRecord?.parentSessionId ?? ''
   const isStandalone = Boolean(priorRecord?.standalone || options.standalone)
-  const cwd = options.cwd ?? activeSpec.cwd ?? priorRecord?.cwd ?? parentSession?.header?.cwd ?? process.cwd()
+  const baseCwd = options.cwd ?? activeSpec.cwd ?? priorRecord?.cwd ?? parentSession?.header?.cwd ?? process.cwd()
+  let worktreeInfo = priorRecord?.worktree && typeof priorRecord.worktree === 'object' ? priorRecord.worktree : null
+  let createdFreshWorktree = false
+  let cwd = baseCwd
+  if (!priorRecord && options.isolation === 'worktree') {
+    try {
+      worktreeInfo = createChildWorktree(baseCwd, targetChildId)
+      createdFreshWorktree = true
+      cwd = worktreeInfo.path
+      if (worktreeInfo.subdirMissing) {
+        ctx.logger?.warn?.(
+          `acp-hub: worktree subdir "${worktreeInfo.relSubdir}" does not exist in commit ${worktreeInfo.baseSha.slice(0, 8)}; `
+          + `falling back to worktree root (${worktreeInfo.worktreeRoot})`,
+        )
+      }
+    } catch (wtErr) {
+      startingRuns.delete(targetChildId)
+      throw wtErr
+    }
+  }
   const notifyParent = !isStandalone && options.notifyParent !== false
   trackRunCwd(targetChildId, cwd)
 
@@ -4638,8 +4837,11 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
     )
   } catch (acquireErr) {
     startingRuns.delete(targetChildId)
-    // Nothing runs for this child, so its cwd registration must not survive.
+    // Nothing runs for this child, so its cwd registration and fresh worktree must not survive.
     untrackRunCwd(targetChildId)
+    if (createdFreshWorktree && worktreeInfo) {
+      try { removeChildWorktree(worktreeInfo) } catch {}
+    }
     throw acquireErr
   }
 
@@ -4715,8 +4917,18 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
   }, { surfaceOp: 'append' })
 
   let autoTitle = priorRecord?.title || ''
-  if (turnNo === 1 && !autoTitle) {
-    if (isStandalone) {
+  const existingLogTitle = (() => {
+    try {
+      const evs = typeof childSession.snapshotEvents === 'function' ? childSession.snapshotEvents() : []
+      return extractLatestSessionTitle(evs)
+    } catch {
+      return ''
+    }
+  })()
+  if (turnNo === 1 && !existingLogTitle) {
+    if (autoTitle && !isBoilerplateSessionTitle(autoTitle)) {
+      autoTitle = setSessionTitle(ctx, childSession, autoTitle)
+    } else if (isStandalone) {
       autoTitle = applySessionAutoTitle(ctx, childSession, rawTask, `${activeSpec.name} 会话`)
     } else {
       // Delegated children used to get no title at all, so every sibling looked the same
@@ -4728,6 +4940,8 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
         childId,
       }))
     }
+  } else if (existingLogTitle && (!autoTitle || isBoilerplateSessionTitle(autoTitle))) {
+    autoTitle = existingLogTitle
   }
   // Flush the opening turn events right away so newly created standalone sessions are
   // immediately visible to DSH's session list and projections without timed focus-stealing retries.
@@ -5111,6 +5325,7 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
     if (
       existingWarm
       && !existingWarm.disposed
+      && !existingWarm.profileStale
       && existingWarm.agentId === activeAgentKey
       && existingWarm.commandKey === commandKey
       && existingWarm.cwd === cwd
@@ -5383,6 +5598,7 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
       generation: runGeneration,
       standalone: isStandalone,
       cwd,
+      ...(worktreeInfo ? { worktree: worktreeInfo } : {}),
       canResume: canResume || canLoad,
       turn: turnNo,
     })
@@ -5415,6 +5631,9 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
 
     void (async () => {
       try {
+        // From here on the child agent may already be writing into the worktree, so a failure
+        // must NOT delete it (that would destroy completed work).
+        state.promptDispatched = true
         const result = await Promise.race([
           agent.request(methods.agent.session.prompt, {
             sessionId: remoteSessionId,
@@ -5459,7 +5678,7 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
         const toolCallsBeforeFinish = Array.isArray(stream.blocks)
           ? stream.blocks.filter(block => block?.type === 'tool-call').length
           : 0
-        stream.finishAll(finalUsage, finalRoute)
+        stream.finishAll(finalUsage, finalRoute, { interrupted: stop === 'aborted' })
         state.finished = true
         childSession.append('step/end', { turn: turnNo, step: stream.step })
         flushPendingContextWindow()
@@ -5601,10 +5820,13 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
             legacyNoticeChars: settlementPolicy.legacyNoticeChars,
             mode: settlementPolicy.mode,
           })
+          const worktreeNotice = worktreeInfo?.path
+            ? `\n[Isolated Worktree] ${worktreeInfo.path} (base ${(worktreeInfo.baseSha || '').slice(0, 8)} — changes are isolated from the main workspace until merged/copied)`
+            : ''
           const notice = {
             id: makeId('acp-notice'),
             role: 'user',
-            content: text(body),
+            content: text(`${body}${worktreeNotice}`),
             source: {
               kind: 'subagent-settled',
               form: 'notice',
@@ -5723,7 +5945,7 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
           state.contextUsage,
           { priorSqliteRowsConsumed: stream.zcodeRowsConsumed },
         )
-        stream.finishAll(finalUsage, finalRoute)
+        stream.finishAll(finalUsage, finalRoute, { interrupted: stop === 'aborted' })
         childSession.append('step/end', { turn: turnNo, step: stream.step })
         flushPendingContextWindow()
         childSession.append('turn/end', { turn: turnNo, reason: buildTurnEndReason(stop, error) })
@@ -5828,10 +6050,22 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
     if (activeRuns.get(childId)?.generation === runGeneration) {
       activeRuns.delete(childId)
     }
+    untrackRunCwd(childId)
+    // A run that failed BEFORE the prompt was dispatched never let the agent touch the worktree,
+    // so clean it up now and do NOT record a dead worktree path in the ledger.
+    // Once the prompt was dispatched the worktree may hold completed work — keep it and record
+    // it in the ledger so it stays reclaimable via delete / purge / prune.
+    let worktreeRemoved = false
+    if (createdFreshWorktree && worktreeInfo && !state.promptDispatched) {
+      try { worktreeRemoved = Boolean(removeChildWorktree(worktreeInfo)) } catch {}
+    }
     recordContinuationEntry(childId, {
       lastStopReason: state.cancelled ? 'cancelled' : 'error',
       unseenError: !state.cancelled,
       lastTurnAt: Date.now(),
+      ...(worktreeInfo && !worktreeRemoved
+        ? { worktree: worktreeInfo }
+        : (worktreeRemoved ? { worktree: null, cwd: baseCwd } : {})),
     })
     emitHubEvent('session', { childId, phase: 'startup-error' })
     coordinator.flushAllIncomplete('ACP failed to start')
@@ -5901,12 +6135,129 @@ function findModeConfigOption(options) {
   )
 }
 
+/**
+ * Build the `dsh-acp` model & reasoning catalog directly from the host DSH `ctx.get('llm')`
+ * registry (matching `@deepseek-ai/dsh-acp`'s exact `JSON.stringify([provider, model])` wire
+ * encoding). Instant (<5ms), always reflects live DSH model additions/removals, and avoids
+ * spawning a probe subprocess that creates blank ghost sessions on disk.
+ */
+export async function buildLiveDshAcpCatalog(ctx, spec = {}, effectiveModel = '') {
+  const llm = ctx?.get?.('llm')
+  if (!llm || typeof llm.listProviders !== 'function' || typeof llm.listModels !== 'function') {
+    return null
+  }
+  let providers = []
+  try {
+    providers = llm.listProviders() || []
+  } catch {
+    return null
+  }
+  if (!Array.isArray(providers) || providers.length === 0) return null
+
+  const groups = await Promise.all(providers.map(async (provider) => {
+    if (!provider?.id) return []
+    let rawModels = []
+    try {
+      rawModels = await llm.listModels(provider.id)
+    } catch {
+      return []
+    }
+    if (!Array.isArray(rawModels) || rawModels.length === 0) return []
+    const entries = await Promise.all(rawModels.map(async (model) => {
+      if (!model?.id) return null
+      const value = JSON.stringify([String(provider.id), String(model.id)])
+      let effortOptions
+      let defaultEffort = ''
+      if (typeof llm.resolveModelInfo === 'function') {
+        try {
+          const info = await llm.resolveModelInfo(provider.id, model.id)
+          if (info?.reasoning && Array.isArray(info.reasoning.efforts)) {
+            effortOptions = info.reasoning.efforts.map(e => ({
+              value: String(e.id),
+              name: String(e.name ?? e.id),
+            }))
+            if (typeof info.reasoning.defaultEffort === 'string' && info.reasoning.defaultEffort) {
+              defaultEffort = info.reasoning.defaultEffort
+            }
+          } else if (info && info.reasoning === undefined) {
+            effortOptions = []
+          }
+        } catch {}
+      }
+      return {
+        value,
+        name: String(model.name ?? model.id),
+        group: String(provider.id),
+        groupName: String(provider.name ?? provider.id),
+        ...(typeof model.description === 'string' && model.description ? { description: model.description } : {}),
+        ...(effortOptions !== undefined ? { effortOptions } : {}),
+        ...(defaultEffort ? { defaultEffort } : {}),
+      }
+    }))
+    return entries.filter(Boolean)
+  }))
+
+  const models = groups.flat()
+  if (models.length === 0) return null
+
+  let initialCurrentModel = ''
+  try {
+    const sel = ctx?.get?.('agentDefaultModel')?.currentSelection?.()
+    if (sel?.provider && sel?.model) {
+      initialCurrentModel = JSON.stringify([String(sel.provider), String(sel.model)])
+    }
+  } catch {}
+  if (!initialCurrentModel || !models.some(m => m.value === initialCurrentModel)) {
+    const specModel = String(spec?.model ?? '').trim()
+    initialCurrentModel = (specModel && models.some(m => m.value === specModel))
+      ? specModel
+      : (models[0]?.value || '')
+  }
+
+  const wanted = String(effectiveModel || '').trim()
+  const probedModel = (wanted && models.some(m => m.value === wanted)) ? wanted : initialCurrentModel
+  const activeMeta = models.find(m => m.value === probedModel)
+  const reasoning = Array.isArray(activeMeta?.effortOptions) ? activeMeta.effortOptions : []
+  const reasoningCurrent = activeMeta?.defaultEffort || reasoning[0]?.value || ''
+
+  return {
+    models,
+    modelConfigId: 'model',
+    current: initialCurrentModel,
+    probedModel,
+    reasoning,
+    reasoningCurrent,
+    reasoningConfigId: 'reasoning_effort',
+    permissionModes: null,
+    agentInfo: { name: 'dsh-acp', title: 'DSH-ACP (Host LLM)' },
+    capabilities: {
+      sessionResume: false,
+      loadSession: true,
+      promptImage: true,
+      mcpHttp: false,
+      mcpSse: false,
+    },
+    slashCommands: [],
+    source: 'host-llm',
+  }
+}
+
 export async function probeAcpCatalog(ctx, spec, { forceRefresh = false, targetModel = '' } = {}) {
+  const family = inferClientFamily(spec.id, spec)
+  const effectiveModel = String(targetModel || spec.model || '').trim()
+
+  // Fast-path for `dsh-acp`: read the live host `ctx.get('llm')` registry directly so
+  // models added/removed in DSH appear immediately without spawning a subprocess.
+  if (family === 'dsh-acp') {
+    try { syncDesktopModelsToAcpProfile(null, { reason: 'catalog-probe' }) } catch {}
+    const liveCatalog = await buildLiveDshAcpCatalog(ctx, spec, effectiveModel)
+    if (liveCatalog) return liveCatalog
+  }
+
   const resolvedCommand = resolveExecutable(spec.command)
   if (!resolvedCommand) {
     throw new Error(`找不到可执行文件: ${spec.command}`)
   }
-  const effectiveModel = String(targetModel || spec.model || '').trim()
   const baseKey = `${resolvedCommand}\u0000${spec.args.join('\u0000')}\u0000${JSON.stringify(spec.env ?? {})}`
   const cached = modelCatalogCache.get(baseKey)
 
@@ -5943,6 +6294,8 @@ export async function probeAcpCatalog(ctx, spec, { forceRefresh = false, targetM
   const runProbe = async () => {
     const slashCommands = []
     const probeCwd = spec.cwd ?? resolveDefaultWorkspaceCwd(ctx)
+    const family = inferClientFamily(spec.id, spec)
+    let probedSessionId = ''
     const child = ctx.subprocess.spawn({
       argv: buildSpawnArgv(resolvedCommand, spec.args),
       cwd: probeCwd,
@@ -5982,6 +6335,7 @@ export async function probeAcpCatalog(ctx, spec, { forceRefresh = false, targetM
         15_000,
         () => terminateChildProcess(child, { immediate: true }),
       )
+      probedSessionId = typeof session?.sessionId === 'string' ? session.sessionId.trim() : ''
       await new Promise(r => setTimeout(r, 100))
 
       let options = Array.isArray(session.configOptions) ? session.configOptions : []
@@ -6085,7 +6439,6 @@ export async function probeAcpCatalog(ctx, spec, { forceRefresh = false, targetM
     }
 
     const caps = initResp?.agentCapabilities ?? {}
-    const family = inferClientFamily(spec.id, spec)
     const value = {
       models,
       modelConfigId: String(modelOption?.id || 'model'),
@@ -6119,6 +6472,27 @@ export async function probeAcpCatalog(ctx, spec, { forceRefresh = false, targetM
   } finally {
     try { connection?.close?.() } catch {}
     terminateChildProcess(child, { immediate: true })
+    // `dsh-acp` persists an empty 4-event session dir on every `session/new` probe.
+    // Remove that blank probe dir so refreshing model lists never fills the sidebar with "新会话".
+    if (family === 'dsh-acp' && probedSessionId && /^[0-9a-f-]{16,64}$/i.test(probedSessionId)) {
+      setTimeout(() => {
+        try {
+          const sessionsRoot = resolve(dshHomeRoot(), 'sessions')
+          if (!existsSync(sessionsRoot)) return
+          for (const group of readdirSync(sessionsRoot)) {
+            const groupRoot = resolve(sessionsRoot, group)
+            const dir = resolve(groupRoot, probedSessionId)
+            if (!dir.startsWith(`${groupRoot}${sep}`) || basename(dir) !== probedSessionId) continue
+            const logFile = join(dir, 'session.v4.jsonl.zstd')
+            if (!existsSync(logFile)) continue
+            const lines = decodeZstdMultiFrame(readFileSync(logFile)).split('\n').filter(Boolean)
+            if (lines.length <= 6 && !lines.slice(1).some(l => /"(?:user|assistant)\/message"/.test(l))) {
+              rmSync(dir, { recursive: true, force: true })
+            }
+          }
+        } catch {}
+      }, 400).unref?.()
+    }
   }
   }
 
@@ -6187,6 +6561,11 @@ function registerDirectAgentTool(ctx, key, getSpec, agentsMap = null) {
         prompt: { type: 'string', description: 'Complete task instructions (or follow-up message when resumeChildId is set).' },
         resumeChildId: { type: 'string', description: 'Optional childId from an earlier run of this ACP agent when continuing the same work thread (forbidden if allowResume=false).' },
         cwd: { type: 'string', description: 'Optional absolute working directory.' },
+        isolation: {
+          type: 'string',
+          enum: ['none', 'worktree'],
+          description: "Optional. 'worktree' checks out a detached Git worktree under $DSH_HOME/acp-worktrees/ for this child.",
+        },
       },
     },
     output: makeActivationOutput(key, initial.name, initial.model),
@@ -6202,7 +6581,12 @@ function registerDirectAgentTool(ctx, key, getSpec, agentsMap = null) {
       const resumeChildId = typeof args?.resumeChildId === 'string' && args.resumeChildId.trim()
         ? args.resumeChildId.trim()
         : undefined
-      const started = await runAcp(parent, ctx, spec, task, key, key, { cwd, resumeChildId, agentsMap })
+      const started = await runAcp(parent, ctx, spec, task, key, key, {
+        cwd,
+        resumeChildId,
+        agentsMap,
+        isolation: args?.isolation === 'worktree' ? 'worktree' : 'none',
+      })
       const resolvedAgent = started.agentId || key
       const resolvedSpec = (agentsMap && agentsMap.get(resolvedAgent)) || spec
       return {
@@ -6308,8 +6692,56 @@ export function resolveDefaultWorkspaceCwd(ctx) {
  * has the filesystem permission the agent shell does not.
  */
 const SAFE_ACP_SESSION_ID_RE = /^session-acp-[A-Za-z0-9_-]{1,128}$/
+const SAFE_TRASH_ID_RE = /^\d{10,16}-session-acp-[A-Za-z0-9_-]{1,128}$/
+const TRASH_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 
-export async function deleteAcpSession(ctx, rawChildId) {
+function acpTrashRoot() {
+  return resolve(dshHomeRoot(), 'acp-trash')
+}
+
+/**
+ * Move a directory, falling back to copy+delete across volumes / while a handle is open.
+ *
+ * The copy fallback must NEVER merge into an existing destination: on Windows `renameSync`
+ * onto an existing directory fails with EPERM, and `cpSync({ force: true })` would then
+ * silently merge old and new history into one dir (duplicate seqs, corrupted log). Copy into
+ * a temporary sibling first and `renameSync` it into place so the destination appears
+ * atomically or not at all.
+ */
+function moveDirSafe(src, dest) {
+  mkdirSync(dirname(dest), { recursive: true })
+  try {
+    renameSync(src, dest)
+    return
+  } catch (err) {
+    if (!['EXDEV', 'EPERM', 'EBUSY', 'EACCES'].includes(String(err?.code || ''))) throw err
+  }
+  if (existsSync(dest)) {
+    throw new Error(`目标目录已存在，拒绝合并覆盖：${dest}`)
+  }
+  const staging = `${dest}.move-${randomUUID()}`
+  try {
+    cpSync(src, staging, { recursive: true, force: true, errorOnExist: true })
+    try {
+      renameSync(staging, dest)
+    } catch (renameErr) {
+      // Destination appeared concurrently -> refuse rather than merge.
+      try { rmSync(staging, { recursive: true, force: true }) } catch {}
+      throw renameErr
+    }
+  } catch (copyErr) {
+    try { if (existsSync(staging)) rmSync(staging, { recursive: true, force: true }) } catch {}
+    throw copyErr
+  }
+  rmSync(src, { recursive: true, force: true })
+}
+
+/**
+ * Remove an ACP session. By default soft-deletes into `$DSH_HOME/acp-trash/<ts>-<childId>`
+ * (retained 7 days, restorable via `restoreTrashedAcpSession`). Pass `{ permanent: true }`
+ * to destroy immediately (used for rolling back aborted handoffs or explicit purge).
+ */
+export async function deleteAcpSession(ctx, rawChildId, { permanent = false } = {}) {
   const ledger = lookupContinuationEntry(rawChildId)
   const childId = ledger?.childId || String(rawChildId ?? '').trim()
   if (!childId || !SAFE_ACP_SESSION_ID_RE.test(childId)) {
@@ -6336,13 +6768,14 @@ export async function deleteAcpSession(ctx, rawChildId) {
   await hibernateWarmSession(childId, 'session-deleted', { immediate: true })
 
   const sessions = readContinuationLedger()
+  const savedLedger = sessions[childId] ? { ...sessions[childId] } : (ledger ? { ...ledger } : null)
   if (sessions[childId]) {
     delete sessions[childId]
     atomicWriteJson(hubSessionsPath(), { sessions })
   }
 
-  // Remove the persisted session directory, wherever its encoded cwd root lives.
-  const removedDirs = []
+  // Locate every persisted session directory for this childId.
+  const matchedDirs = []
   const sessionsRoot = resolve(dshHomeRoot(), 'sessions')
   try {
     if (existsSync(sessionsRoot)) {
@@ -6352,55 +6785,449 @@ export async function deleteAcpSession(ctx, rawChildId) {
         // Defense-in-depth containment check against path traversal.
         if (!dir.startsWith(`${groupRoot}${sep}`) || basename(dir) !== childId) continue
         if (existsSync(dir)) {
-          rmSync(dir, { recursive: true, force: true })
-          removedDirs.push(dir)
+          matchedDirs.push({ group, dir })
         }
       }
     }
   } catch (error) {
-    ctx.logger?.warn?.(`acp-hub: remove session dir for ${childId} failed: ${String(error?.message ?? error)}`)
+    ctx.logger?.warn?.(`acp-hub: scan session dirs for ${childId} failed: ${String(error?.message ?? error)}`)
   }
-  emitHubEvent('session-deleted', { childId })
-  return { childId, removedLedger: Boolean(ledger), removedDirs }
+
+  const removedDirs = []
+  let trashId = ''
+  let trashed = false
+
+  if (permanent || (!savedLedger && matchedDirs.length === 0)) {
+    for (const { dir } of matchedDirs) {
+      try {
+        rmSync(dir, { recursive: true, force: true })
+        removedDirs.push(dir)
+      } catch (error) {
+        ctx.logger?.warn?.(`acp-hub: remove session dir for ${childId} failed: ${String(error?.message ?? error)}`)
+      }
+    }
+    if (savedLedger?.worktree?.path) {
+      try { removeChildWorktree(savedLedger.worktree) } catch {}
+    }
+  } else {
+    const now = Date.now()
+    trashId = `${now}-${childId}`
+    const trashRoot = acpTrashRoot()
+    const entryDir = resolve(trashRoot, trashId)
+    if (!entryDir.startsWith(`${trashRoot}${sep}`)) {
+      throw new Error('无效的回收站路径')
+    }
+    mkdirSync(entryDir, { recursive: true })
+    const archivedDirs = []
+    for (let i = 0; i < matchedDirs.length; i += 1) {
+      const { group, dir } = matchedDirs[i]
+      const subdirName = `session-dir-${i}`
+      const dest = join(entryDir, subdirName)
+      try {
+        moveDirSafe(dir, dest)
+        removedDirs.push(dir)
+        archivedDirs.push({ group, originalDir: dir, subdir: subdirName })
+      } catch (error) {
+        ctx.logger?.warn?.(`acp-hub: move session dir for ${childId} to trash failed: ${String(error?.message ?? error)}`)
+      }
+    }
+    const meta = {
+      version: 1,
+      trashId,
+      childId,
+      deletedAt: now,
+      expiresAt: now + TRASH_RETENTION_MS,
+      ledger: savedLedger,
+      dirs: archivedDirs,
+    }
+    atomicWriteJson(join(entryDir, 'meta.json'), meta)
+    trashed = true
+  }
+
+  emitHubEvent('session-deleted', { childId, trashed, trashId })
+  return { childId, trashed, trashId, removedLedger: Boolean(savedLedger), removedDirs }
+}
+
+/** List all restorable ACP sessions currently in `$DSH_HOME/acp-trash`. */
+export function listTrashedAcpSessions() {
+  const trashRoot = acpTrashRoot()
+  if (!existsSync(trashRoot)) return []
+  const now = Date.now()
+  const items = []
+  let entries = []
+  try { entries = readdirSync(trashRoot) } catch { return [] }
+  for (const name of entries) {
+    if (!SAFE_TRASH_ID_RE.test(name)) continue
+    const entryDir = resolve(trashRoot, name)
+    if (!entryDir.startsWith(`${trashRoot}${sep}`)) continue
+    const meta = readJsonSafe(join(entryDir, 'meta.json'), null)
+    const metaChildId = String(meta?.childId || '')
+    // An entry whose meta.json is missing/corrupt (crash between moving dirs and writing meta)
+    // must stay VISIBLE so the user can purge it manually; hiding it would leak disk space.
+    const corrupt = !meta || !SAFE_ACP_SESSION_ID_RE.test(metaChildId)
+    const deletedAt = trashEntryDeletedAt(entryDir, name, meta)
+    const expiresAt = Number(meta?.expiresAt) || (deletedAt > 0 ? deletedAt + TRASH_RETENTION_MS : 0)
+    const ledger = meta?.ledger && typeof meta.ledger === 'object' ? meta.ledger : {}
+    items.push({
+      trashId: name,
+      childId: corrupt ? '' : metaChildId,
+      corrupt,
+      agentId: String(ledger.agentId || ''),
+      label: String(ledger.label || ledger.agentId || 'ACP 会话'),
+      title: String(ledger.title || ledger.label || (corrupt ? '损坏的回收站条目' : metaChildId)),
+      model: String(ledger.model || ''),
+      turn: Number(ledger.turn) || 0,
+      standalone: Boolean(ledger.standalone),
+      hasWorktree: Boolean(ledger.worktree?.path),
+      deletedAt,
+      expiresAt,
+      daysLeft: Math.max(0, Math.ceil((expiresAt - now) / (24 * 60 * 60 * 1000))),
+      dirCount: Array.isArray(meta?.dirs) ? meta.dirs.length : 0,
+    })
+  }
+  return items.sort((a, b) => b.deletedAt - a.deletedAt)
+}
+
+/** Restore a soft-deleted ACP session from `$DSH_HOME/acp-trash` back into active sessions + ledger. */
+export async function restoreTrashedAcpSession(ctx, rawTrashId) {
+  const trashId = String(rawTrashId ?? '').trim()
+  if (!SAFE_TRASH_ID_RE.test(trashId)) {
+    throw new Error('无效的回收站条目 ID')
+  }
+  const trashRoot = acpTrashRoot()
+  const entryDir = resolve(trashRoot, trashId)
+  if (!entryDir.startsWith(`${trashRoot}${sep}`) || !existsSync(entryDir)) {
+    throw new Error(`未找到回收站条目 "${trashId}"`)
+  }
+  const meta = readJsonSafe(join(entryDir, 'meta.json'), null)
+  if (!meta || !SAFE_ACP_SESSION_ID_RE.test(String(meta.childId || ''))) {
+    throw new Error('回收站元数据损坏，无法恢复')
+  }
+  const childId = meta.childId
+  const sessionsRoot = resolve(dshHomeRoot(), 'sessions')
+  // Phase 1 — validate EVERY planned move before touching the filesystem. Moving first and
+  // failing later would leave a half-restored state (dirs on disk, no ledger row, trash entry
+  // still present) that the user can never recover from by retrying.
+  const plan = []
+  for (const item of (Array.isArray(meta.dirs) ? meta.dirs : [])) {
+    const src = resolve(entryDir, String(item.subdir || ''))
+    const dest = resolve(sessionsRoot, String(item.group || ''), childId)
+    if (!src.startsWith(`${entryDir}${sep}`) || !dest.startsWith(`${sessionsRoot}${sep}`) || basename(dest) !== childId) {
+      continue
+    }
+    if (!existsSync(src)) continue
+    if (existsSync(dest)) {
+      throw new Error(`目标会话目录已存在，无法覆盖恢复：${childId}`)
+    }
+    plan.push({ src, dest })
+  }
+
+  // Phase 2 — move, rolling back every completed move if one fails, so the trash entry stays
+  // intact and the operation is safely retryable.
+  const moved = []
+  try {
+    for (const { src, dest } of plan) {
+      moveDirSafe(src, dest)
+      moved.push({ src, dest })
+    }
+  } catch (moveErr) {
+    for (const { src, dest } of moved.reverse()) {
+      try { moveDirSafe(dest, src) } catch (rbErr) {
+        ctx?.logger?.warn?.(`acp-hub: rollback of restored dir failed for ${childId}: ${String(rbErr?.message ?? rbErr)}`)
+      }
+    }
+    throw moveErr
+  }
+  const restoredDirs = moved.map(m => m.dest)
+  if (meta.ledger && typeof meta.ledger === 'object') {
+    const sessions = readContinuationLedger()
+    sessions[childId] = { ...meta.ledger, childId, updatedAt: Date.now() }
+    atomicWriteJson(hubSessionsPath(), { sessions })
+  }
+  deletedSessionIds.delete(childId)
+  try { rmSync(entryDir, { recursive: true, force: true }) } catch {}
+  emitHubEvent('session-restored', { childId, trashId })
+  return { childId, trashId, restoredDirs, restoredLedger: Boolean(meta.ledger) }
+}
+
+/** Permanently purge one trash entry (or `'all'`), releasing any associated git worktree. */
+export async function purgeTrashedAcpSession(ctx, rawTrashId) {
+  const target = String(rawTrashId ?? '').trim()
+  const trashRoot = acpTrashRoot()
+  if (!existsSync(trashRoot)) return { purged: [], failed: [] }
+  const targets = target === 'all'
+    ? readdirSync(trashRoot).filter(name => SAFE_TRASH_ID_RE.test(name))
+    : [target]
+  const purged = []
+  // A single locked / read-only entry must not abort the whole batch, and partial progress
+  // must still be reported so the UI can refresh.
+  const failed = []
+  for (const id of targets) {
+    if (!SAFE_TRASH_ID_RE.test(id)) {
+      throw new Error(`无效的回收站条目 ID "${id}"`)
+    }
+    const entryDir = resolve(trashRoot, id)
+    if (!entryDir.startsWith(`${trashRoot}${sep}`) || !existsSync(entryDir)) continue
+    const meta = readJsonSafe(join(entryDir, 'meta.json'), null)
+    try {
+      if (meta?.ledger?.worktree?.path) {
+        try { removeChildWorktree(meta.ledger.worktree) } catch {}
+      }
+      rmSync(entryDir, { recursive: true, force: true })
+      purged.push(id)
+    } catch (err) {
+      failed.push({ id, error: String(err?.message ?? err) })
+      ctx?.logger?.warn?.(`acp-hub: purge trash ${id} failed: ${String(err?.message ?? err)}`)
+    }
+  }
+  if (purged.length > 0) emitHubEvent('trash-updated', { purged })
+  return { purged, failed }
+}
+
+/**
+ * Best-effort deletion timestamp for a trash entry whose `meta.json` is missing or corrupt
+ * (crash between moving dirs and writing meta). Falls back to the `<ts>-` prefix encoded in the
+ * directory name, then to the directory mtime, so orphan entries still expire instead of
+ * leaking disk space forever.
+ */
+function trashEntryDeletedAt(entryDir, name, meta) {
+  const fromMeta = Number(meta?.deletedAt)
+  if (Number.isFinite(fromMeta) && fromMeta > 0) return fromMeta
+  const fromName = Number(String(name).split('-')[0])
+  if (Number.isFinite(fromName) && fromName > 0) return fromName
+  try {
+    const st = statSync(entryDir)
+    return Number(st.mtimeMs) || 0
+  } catch {
+    return 0
+  }
+}
+
+/** Auto-purge expired trash entries older than 7 days. */
+export function pruneExpiredTrashEntries(ctx) {
+  const trashRoot = acpTrashRoot()
+  if (!existsSync(trashRoot)) return 0
+  const now = Date.now()
+  let count = 0
+  let entries = []
+  try { entries = readdirSync(trashRoot) } catch { return 0 }
+  for (const name of entries) {
+    if (!SAFE_TRASH_ID_RE.test(name)) continue
+    const entryDir = resolve(trashRoot, name)
+    if (!entryDir.startsWith(`${trashRoot}${sep}`)) continue
+    const meta = readJsonSafe(join(entryDir, 'meta.json'), null)
+    const deletedAt = trashEntryDeletedAt(entryDir, name, meta)
+    const expiresAt = Number(meta?.expiresAt) || (deletedAt > 0 ? deletedAt + TRASH_RETENTION_MS : 0)
+    if (expiresAt > 0 && expiresAt < now) {
+      try {
+        if (meta?.ledger?.worktree?.path) {
+          try { removeChildWorktree(meta.ledger.worktree) } catch {}
+        }
+        rmSync(entryDir, { recursive: true, force: true })
+        count += 1
+      } catch (e) {
+        ctx?.logger?.warn?.(`acp-hub: prune expired trash ${name} failed: ${String(e?.message ?? e)}`)
+      }
+    }
+  }
+  if (count > 0) ctx?.logger?.info?.(`acp-hub: pruned ${count} expired trash session(s)`)
+  return count
 }
 
 let sessionLogRepairStarted = false
 
+const ZSTD_MAGIC_U32 = 0xfd2fb528
+const ZSTD_CHECKSUM_OPTIONS = { params: { [zlibConstants.ZSTD_c_checksumFlag]: 1 } }
+
 /**
- * Scan stored ACP child sessions on disk and repair any malformed `turn/end` reason
- * payloads (e.g. bare `{ kind: 'aborted' }` without inner `reason: { kind: 'user' }` or
- * `{ kind: 'error' }` without inner `error: { message, code }`).
+ * RFC 8878 structural Zstandard frame scanner (matching DSH `dsh-session-persistence-jsonl`).
+ * Parses frame headers & block sizes instead of scanning for raw magic bytes so compressed
+ * payloads that happen to contain `28 b5 2f fd` never cause false frame splits.
+ */
+function scanZstdFrames(buf, maxFrames = Number.POSITIVE_INFINITY) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0) return { frames: [] }
+  const frames = []
+  let offset = 0
+  while (offset < buf.length) {
+    const start = offset
+    if (buf.length - offset < 4) return { frames, tornStart: start }
+    if (buf.readUInt32LE(offset) !== ZSTD_MAGIC_U32) return { frames, tornStart: start }
+    offset += 4
+    if (offset === buf.length) return { frames, tornStart: start }
+    const descriptor = buf.readUInt8(offset)
+    offset += 1
+    if ((descriptor & 24) !== 0) return { frames, tornStart: start }
+    const contentSizeFlag = descriptor >>> 6
+    const singleSegment = (descriptor & 32) !== 0
+    const checksum = (descriptor & 4) !== 0
+    const dictionaryFlag = descriptor & 3
+    const dictionaryBytes = dictionaryFlag === 3 ? 4 : dictionaryFlag
+    const contentSizeBytes = contentSizeFlag === 0 ? (singleSegment ? 1 : 0) : (1 << contentSizeFlag)
+    const remainingHeaderBytes = (singleSegment ? 0 : 1) + dictionaryBytes + contentSizeBytes
+    if (buf.length - offset < remainingHeaderBytes) return { frames, tornStart: start }
+    offset += remainingHeaderBytes
+    for (;;) {
+      if (buf.length - offset < 3) return { frames, tornStart: start }
+      const blockHeader = buf.readUIntLE(offset, 3)
+      offset += 3
+      const lastBlock = (blockHeader & 1) !== 0
+      const blockType = (blockHeader >>> 1) & 3
+      const blockSize = blockHeader >>> 3
+      if (blockType === 3) return { frames, tornStart: start }
+      const payloadBytes = blockType === 1 ? 1 : blockSize
+      if (buf.length - offset < payloadBytes) return { frames, tornStart: start }
+      offset += payloadBytes
+      if (lastBlock) break
+    }
+    if (checksum) {
+      if (buf.length - offset < 4) return { frames, tornStart: start }
+      offset += 4
+    }
+    frames.push({ start, end: offset, checksum })
+    if (frames.length === maxFrames) return { frames }
+  }
+  return { frames }
+}
+
+/**
+ * Decode every complete Zstandard frame and concatenate the plaintext.
  *
- * Without this repair, `dsh-client-ui-chat` throws `Cannot read properties of undefined (reading 'kind')`
- * during event matching and the session chat view stays blank when reopened.
+ * Returns `{ text, tornStart }`: `tornStart` is defined when the file ends with a truncated /
+ * corrupted frame (crash, power loss, killed writer). Callers MUST NOT treat a torn tail as
+ * "nothing there" — the bytes after `tornStart` may still hold fully written events, so the
+ * original file has to be quarantined before any rewrite.
+ */
+function decodeZstdMultiFrameDetailed(buf) {
+  const { frames, tornStart } = scanZstdFrames(buf)
+  if (frames.length === 0) return { text: '', tornStart }
+  const parts = []
+  for (const f of frames) {
+    try {
+      parts.push(zstdDecompressSync(buf.subarray(f.start, f.end)).toString('utf8'))
+    } catch {
+      // A frame whose header parsed but whose payload is damaged: stop here and report the
+      // remainder as torn so the caller backs the file up instead of rewriting from partial data.
+      return { text: parts.join(''), tornStart: f.start }
+    }
+  }
+  return { text: parts.join(''), tornStart }
+}
+
+function decodeZstdMultiFrame(buf) {
+  return decodeZstdMultiFrameDetailed(buf).text
+}
+
+/**
+ * Matches DSH `dsh-session-persistence-jsonl` `assertZstdHeaderFrame`:
+ * the first Zstandard frame of a `session.v4.jsonl.zstd` file MUST contain
+ * exactly one newline-terminated header line and nothing else.
+ */
+export function isIndependentZstdHeaderFrame(buf) {
+  const { frames } = scanZstdFrames(buf, 1)
+  if (frames.length === 0) return false
+  try {
+    const pt = zstdDecompressSync(buf.subarray(frames[0].start, frames[0].end))
+    return pt.length > 0 && pt.indexOf(10) === pt.length - 1
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Encode a DSH v4 session log in the exact physical framing required by
+ * `dsh-session-persistence-jsonl`: an independent checksummed Zstandard frame
+ * for the header line, followed by a separate checksummed frame for event lines.
+ */
+export function encodeZstdSessionLog(headerLine, eventLines) {
+  const headerBuf = Buffer.from(`${String(headerLine).replace(/\r?\n$/, '')}\n`, 'utf8')
+  const headerFrame = zstdCompressSync(headerBuf, ZSTD_CHECKSUM_OPTIONS)
+  if (!Array.isArray(eventLines) || eventLines.length === 0) return headerFrame
+  const bodyBuf = Buffer.from(`${eventLines.join('\n')}\n`, 'utf8')
+  const eventFrame = zstdCompressSync(bodyBuf, ZSTD_CHECKSUM_OPTIONS)
+  return Buffer.concat([headerFrame, eventFrame])
+}
+
+function readTitleFromProjcache(sessionId) {
+  const sid = String(sessionId ?? '').trim()
+  if (!sid || /[/\\]/.test(sid)) return ''
+  const p = resolve(dshHomeRoot(), 'storages', 'session_projcache', 'sessions', `${sid}.json`)
+  const doc = readJsonSafe(p, null)
+  const t = String(doc?.record?.rows?.title?.val ?? '').trim()
+  return t && !isBoilerplateSessionTitle(t) ? t : ''
+}
+
+function syncProjcacheTitleOnDisk(sessionId, titleVal, titleSeq) {
+  const sid = String(sessionId ?? '').trim()
+  const title = String(titleVal ?? '').trim()
+  if (!sid || !title || /[/\\]/.test(sid)) return false
+  const p = resolve(dshHomeRoot(), 'storages', 'session_projcache', 'sessions', `${sid}.json`)
+  if (!existsSync(p)) return false
+  const doc = readJsonSafe(p, null)
+  const rows = doc?.record?.rows
+  if (!rows || typeof rows !== 'object') return false
+  const prevTitle = String(rows.title?.val ?? '').trim()
+  if (prevTitle === title) return false
+  rows.title = {
+    ver: Number(rows.title?.ver) || 1,
+    seq: Number.isFinite(titleSeq) ? titleSeq : (Number(rows.title?.seq) || 0),
+    val: title,
+  }
+  try {
+    atomicWriteJson(p, doc)
+    return true
+  } catch {
+    return false
+  }
+}
+
+const LOG_REPAIR_RECENT_WINDOW_MS = 10 * 60 * 1000
+
+/**
+ * Scan stored ACP child sessions on disk and repair:
+ * 1) malformed `turn/end` reason payloads (bare `{ kind: 'aborted' }` / `{ kind: 'error' }`);
+ * 2) duplicate/colliding `seq` numbers caused by an earlier concurrent title injection;
+ * 3) boilerplate handoff fallback titles (`请承接上方 DSH 会话…`), appending a real
+ *    `session/title` event derived from the source session title or ledger and syncing
+ *    `session_projcache` so sidebars show distinct names immediately;
+ * 4) expired soft-deleted trash entries (> 7 days).
  *
- * Runs at most once per process, off the plugin-activation path, and never touches a log
- * whose session is still live in this process (an open persistence handle holds a byte
- * cursor, so rewriting the file underneath it would corrupt the next append).
+ * Runs at most once per process, off the plugin-activation path, never touches a live
+ * session or a file modified in the last 10 minutes (unless `force: true`).
  */
 export function repairStoredSessionLogsOnDisk(ctx) {
   if (sessionLogRepairStarted) return
   sessionLogRepairStarted = true
   const run = () => {
     try { repairStoredSessionLogsNow(ctx) } catch {}
+    try { pruneExpiredTrashEntries(ctx) } catch {}
   }
-  // Defer so plugin activation never blocks on decompressing every stored ACP log.
-  if (typeof setTimeout === 'function') setTimeout(run, 1500)
-  else run()
+  // Defer + unref so plugin activation and test processes never block on disk scans.
+  if (typeof setTimeout === 'function') {
+    const timer = setTimeout(run, 1500)
+    timer?.unref?.()
+  } else {
+    run()
+  }
 }
 
-function repairStoredSessionLogsNow(ctx) {
+export function repairStoredSessionLogsNow(ctx, { force = false } = {}) {
   const isLive = (childId) => {
     if (activeRuns.has(childId) || startingRuns.has(childId)) return true
     try {
-      return Boolean(ctx?.sessions?.get?.(childId))
+      if (ctx?.sessions?.get?.(childId)) return true
+      if (ctx?.get?.('agents')?.get?.(childId)) return true
+      return false
     } catch {
       return true
     }
   }
   const root = resolve(dshHomeRoot(), 'sessions')
-  if (!existsSync(root)) return
-  const MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+  if (!existsSync(root)) return { repaired: [], syncedCache: [] }
+  const ledgerMap = readContinuationLedger()
+  let ledgerDirty = false
+  const repaired = []
+  const syncedCache = []
+  const now = Date.now()
   for (const group of readdirSync(root)) {
     const gdir = join(root, group)
     let subs = []
@@ -6411,49 +7238,211 @@ function repairStoredSessionLogsNow(ctx) {
       const file = join(gdir, d, 'session.v4.jsonl.zstd')
       if (!existsSync(file)) continue
       try {
+        if (!force) {
+          const st = statSync(file)
+          if (now - st.mtimeMs < LOG_REPAIR_RECENT_WINDOW_MS) continue
+        }
         const raw = readFileSync(file)
-        const offsets = []
-        let idx = 0
-        while ((idx = raw.indexOf(MAGIC, idx)) !== -1) { offsets.push(idx); idx += 4 }
-        if (offsets.length === 0) continue
-        const text = offsets.map((s, k) => zstdDecompressSync(raw.subarray(s, k + 1 < offsets.length ? offsets[k + 1] : raw.length)).toString('utf8')).join('')
+        const needsHeaderFrameSplit = !isIndependentZstdHeaderFrame(raw)
+        const { text, tornStart } = decodeZstdMultiFrameDetailed(raw)
+        // A torn tail frame means the writer died mid-append: the bytes after `tornStart` may
+        // contain fully written events, so this file MUST be rewritten (to drop the garbage)
+        // AND backed up first. Never rewrite a torn log without quarantining the original.
+        const hasTornTail = tornStart !== undefined
+        if (!text) {
+          // Even frame 0 (the header frame) is unreadable/torn: we cannot reconstruct a valid
+          // header, so NEVER overwrite the file with an empty header. Quarantine a copy once
+          // (if not already backed up) and skip rewriting.
+          if (hasTornTail) {
+            try {
+              const qDir = resolve(dshHomeRoot(), 'acp-corrupt-logs')
+              mkdirSync(qDir, { recursive: true })
+              const existing = readdirSync(qDir).some(n => n.startsWith(`${d}-`))
+              if (!existing) {
+                copyFileSync(file, join(qDir, `${d}-${now}.jsonl.zstd`))
+                ctx?.logger?.warn?.(`acp-hub: quarantined unreadable log ${d} (tornStart=${tornStart}) into ${qDir}`)
+              }
+            } catch {}
+          }
+          continue
+        }
         const lines = text.split('\n').filter(Boolean)
-        let fileChanged = false
-        const newLines = lines.map((line, i) => {
-          if (i === 0) return line
+        if (lines.length === 0) continue
+        if (lines.length < 2 && !hasTornTail) continue
+        const headerLine = lines[0]
+        let headerValid = false
+        try {
+          const parsedHeader = JSON.parse(headerLine)
+          headerValid = Boolean(parsedHeader && typeof parsedHeader === 'object')
+        } catch {}
+        if (!headerValid) continue
+        let fileChanged = needsHeaderFrameSplit || hasTornTail
+        // `slots` keeps a strict 1:1 mapping to the original physical lines:
+        //   - parsed entry -> { ev }   (repairable event object)
+        //   - unparsable  -> { raw }  (corrupted / half-written line; excluded from the rewritten
+        //                               log but quarantined verbatim before the rewrite)
+        const slots = []
+        for (let i = 1; i < lines.length; i += 1) {
+          let ev = null
           try {
-            const ev = JSON.parse(line)
-            if (ev.type !== 'turn/end') return line
+            ev = JSON.parse(lines[i])
+          } catch {
+            slots.push({ raw: lines[i] })
+            continue
+          }
+          if (ev && typeof ev === 'object' && ev.type === 'turn/end') {
             const reason = ev.data?.reason
             if (reason?.kind === 'aborted' && !reason.reason) {
               ev.data.reason = { kind: 'aborted', reason: { kind: 'user' } }
+              fileChanged = true
             } else if (reason?.kind === 'error' && !reason.error) {
               ev.data.reason = { kind: 'error', error: { message: 'error', code: 'UNKNOWN' } }
-            } else {
-              return line
+              fileChanged = true
             }
-            fileChanged = true
-            return JSON.stringify(ev)
-          } catch {
-            return line
           }
-        })
+          slots.push({ ev })
+        }
+        if (!slots.some(s => s.ev) && !hasTornTail) continue
+        // An unparsable line makes DSH's reader reject the whole session, so the presence of a
+        // corrupted line is itself a required repair even when nothing else needs fixing.
+        if (slots.some(s => s.raw)) fileChanged = true
+
+        // Repair duplicate `seq` / colliding injected `session/title` events so
+        // `sessionFormatCatalog.createRestore` never rejects the log with a seq gap.
+        // Raw (unparsable) slots are excluded from seq logic.
+        const eventSlots = slots.filter(s => s.ev)
+        const hasSeqBad = eventSlots.some((s, idx) => s.ev.seq !== idx)
+        let orderedSlots = slots
+        if (hasSeqBad) {
+          let rescuedCollidingTitle = null
+          const filtered = []
+          for (let i = 0; i < eventSlots.length; i += 1) {
+            const cur = eventSlots[i]
+            const next = eventSlots[i + 1]
+            if (
+              next
+              && cur.ev.type === 'session/title'
+              && cur.ev.seq === next.ev.seq
+              && Array.isArray(cur.ev.data?.messageSeqs)
+              && cur.ev.data.messageSeqs.length === 0
+            ) {
+              // Keep the latest colliding injected title and move it to the tail; superseded
+              // duplicate empty-messageSeqs titles are folded so no unnumbered stale seq leaks back.
+              rescuedCollidingTitle = cur
+              continue
+            }
+            filtered.push(cur)
+          }
+          for (let i = 0; i < filtered.length; i += 1) {
+            filtered[i].ev.seq = i
+          }
+          if (rescuedCollidingTitle) {
+            rescuedCollidingTitle.ev.seq = filtered.length
+            filtered.push(rescuedCollidingTitle)
+          }
+          const rawSlots = slots.filter(s => s.raw)
+          orderedSlots = [...rawSlots, ...filtered]
+          fileChanged = true
+        }
+        const workingEvents = orderedSlots.filter(s => s.ev).map(s => s.ev)
+
+        let maxSeq = -1
+        let lastTitleVal = ''
+        let lastTitleSeq = -1
+        for (const ev of workingEvents) {
+          if (typeof ev.seq === 'number' && ev.seq > maxSeq) maxSeq = ev.seq
+          if (ev.type === 'session/title') {
+            lastTitleVal = String(ev.data?.title ?? '').trim()
+            lastTitleSeq = typeof ev.seq === 'number' ? ev.seq : maxSeq
+          }
+        }
+
+        // Repair boilerplate handoff fallback titles by appending a real `session/title` event.
+        if (workingEvents.length > 0 && isBoilerplateSessionTitle(lastTitleVal)) {
+          const rec = ledgerMap[d] || null
+          const srcTitle = rec?.handoffFromSessionId ? readTitleFromProjcache(rec.handoffFromSessionId) : ''
+          const ledgerTitle = rec?.title && !isBoilerplateSessionTitle(rec.title) ? rec.title : ''
+          const followUserMsg = workingEvents
+            .filter(e => e.type === 'user/message')
+            .map(e => extractTextFromContent(e.data?.content ?? e.data?.message?.content))
+            .find(t => t && !isBoilerplateSessionTitle(t)) || ''
+          const repairedTitle = buildHandoffSessionTitle({
+            label: rec?.label || 'ACP',
+            sourceTitle: srcTitle || ledgerTitle,
+            firstRealUserText: followUserMsg,
+          })
+          if (repairedTitle && !isBoilerplateSessionTitle(repairedTitle)) {
+            const nextSeq = maxSeq + 1
+            const titleEv = {
+              type: 'session/title',
+              seq: nextSeq,
+              time: Date.now(),
+              data: {
+                title: repairedTitle,
+                messageSeqs: [],
+                source: { kind: 'user' },
+              },
+            }
+            orderedSlots.push({ ev: titleEv })
+            lastTitleVal = repairedTitle
+            lastTitleSeq = nextSeq
+            fileChanged = true
+            if (rec) {
+              ledgerMap[d] = { ...rec, title: repairedTitle }
+              ledgerDirty = true
+            }
+          }
+        }
+
+        if (lastTitleVal && !isBoilerplateSessionTitle(lastTitleVal)) {
+          if (syncProjcacheTitleOnDisk(d, lastTitleVal, lastTitleSeq)) {
+            syncedCache.push(d)
+          }
+        }
+
         if (!fileChanged) continue
+        // Data that cannot survive the rewrite is removed from the active log (a log containing
+        // an unparsable line or a torn frame makes DSH's reader reject the whole session) but is
+        // NEVER lost: the original file is copied verbatim into
+        // `$DSH_HOME/acp-corrupt-logs/<childId>-<ts>.jsonl.zstd` BEFORE the rewrite.
+        const quarantinedLines = orderedSlots.filter(s => s.raw).map(s => s.raw)
+        if (quarantinedLines.length > 0 || hasTornTail) {
+          try {
+            const qDir = resolve(dshHomeRoot(), 'acp-corrupt-logs')
+            mkdirSync(qDir, { recursive: true })
+            copyFileSync(file, join(qDir, `${d}-${now}.jsonl.zstd`))
+            ctx?.logger?.warn?.(
+              `acp-hub: quarantined ${d} (${quarantinedLines.length} unparsable line(s), tornTail=${hasTornTail}) into ${qDir}`,
+            )
+          } catch (qErr) {
+            // Refuse to rewrite when the backup failed — losing history is worse than not repairing.
+            ctx?.logger?.warn?.(`acp-hub: skip repair for ${d}, corrupt-log backup failed: ${String(qErr?.message ?? qErr)}`)
+            continue
+          }
+        }
+        const eventLines = orderedSlots.filter(s => s.ev).map(s => JSON.stringify(s.ev))
         // Atomic replace: a crash mid-write must never truncate the user's history.
+        // MUST use independent Zstd header frame + separate event frame to satisfy
+        // DSH `dsh-session-persistence-jsonl` `assertZstdHeaderFrame`.
         const tmp = `${file}.repair-${process.pid}.tmp`
         try {
-          writeFileSync(tmp, zstdCompressSync(Buffer.from(newLines.join('\n') + '\n', 'utf8')))
+          writeFileSync(tmp, encodeZstdSessionLog(headerLine, eventLines))
           renameSync(tmp, file)
         } catch (writeErr) {
           try { if (existsSync(tmp)) unlinkSync(tmp) } catch {}
           throw writeErr
         }
-        ctx?.logger?.info?.(`acp-hub: repaired malformed turn/end events in stored log: ${d}`)
+        repaired.push(d)
+        ctx?.logger?.info?.(`acp-hub: repaired stored log for ${d}`)
       } catch (e) {
         ctx?.logger?.warn?.(`acp-hub: log repair check failed for ${d}: ${String(e?.message ?? e)}`)
       }
     }
   }
+  if (ledgerDirty) {
+    try { atomicWriteJson(hubSessionsPath(), { sessions: ledgerMap }) } catch {}
+  }
+  return { repaired, syncedCache }
 }
 
 /**
@@ -6513,10 +7502,18 @@ export async function readSourceSessionForHandoff(ctx, sourceSessionId) {
   const live = ctx?.sessions?.get?.(sid)
   if (live) {
     const events = typeof live.snapshotEvents === 'function' ? live.snapshotEvents() : []
+    const evList = Array.isArray(events) ? events : []
+    let svcTitle = ''
+    try {
+      const titleSvc = ctx?.get?.('sessionTitle')
+      const snap = typeof titleSvc?.get === 'function' ? titleSvc.get(live) : null
+      if (typeof snap?.title === 'string' && !isBoilerplateSessionTitle(snap.title)) svcTitle = snap.title.trim()
+    } catch {}
+    const title = svcTitle || extractLatestSessionTitle(evList) || String(live.header?.title ?? '').trim()
     return {
-      events: Array.isArray(events) ? events : [],
+      events: evList,
       cwd: live.header?.cwd || '',
-      title: live.header?.title || '',
+      title,
     }
   }
   const persistenceSvc = ctx?.get?.('sessionPersistence')
@@ -6525,10 +7522,12 @@ export async function readSourceSessionForHandoff(ctx, sourceSessionId) {
     try {
       handle = await persistenceSvc.open(sid, 'read')
       const stored = await handle.read()
+      const evList = Array.isArray(stored?.events) ? stored.events : []
+      const title = extractLatestSessionTitle(evList) || String(handle?.header?.title ?? '').trim()
       return {
-        events: Array.isArray(stored?.events) ? stored.events : [],
+        events: evList,
         cwd: handle?.header?.cwd || '',
-        title: handle?.header?.title || '',
+        title,
       }
     } catch {
       return { events: [], cwd: '', title: '' }
@@ -6582,11 +7581,16 @@ export async function handoffSessionToAcp(ctx, agentsMap, {
     || (initialBridge.hasContent
       ? '请承接上方 DSH 会话的任务脉络与当前进度，简要确认你理解的现状并继续推进下一步工作。'
       : '请检查当前工作区并说明可以如何继续推进任务。')
-  const titleSource = userPrompt
-    || String(source.title ?? '').trim()
-    || initialBridge.bridge?.recentTurns?.find(t => t.role === 'user')?.text
-    || ''
-  const sessionTitle = deriveSessionTitleFromPrompt(titleSource, `${spec.name} 接力会话`)
+  const firstRealUserText = initialBridge.bridge?.recentTurns
+    ?.filter(t => t.role === 'user')
+    ?.map(t => t.text)
+    ?.find(t => !isBoilerplateSessionTitle(t)) || ''
+  const sessionTitle = buildHandoffSessionTitle({
+    label: spec.name,
+    userPrompt,
+    sourceTitle: String(source.title ?? '').trim(),
+    firstRealUserText,
+  })
   const normalizedLocation = location === 'ad-hoc' ? 'ad-hoc' : 'project'
   const childId = `session-acp-${randomUUID()}`
 
@@ -6594,9 +7598,12 @@ export async function handoffSessionToAcp(ctx, agentsMap, {
   const agentPreset = await resolveDefaultAgentPresetId(ctx)
   const acquired = await acquireChildSession(ctx, childId, false, {
     cwd,
-    title: sessionTitle,
     ...(agentPreset ? { agentPreset } : {}),
   }, 0)
+  // Write `session/title` directly to the event log BEFORE closing persistence so DSH's
+  // fallback title generator never overwrites it with the boilerplate handoff prompt.
+  setSessionTitle(ctx, acquired.childSession, sessionTitle)
+  try { await ctx.sessions?.flush?.(acquired.childSession) } catch {}
   await acquired.persistence?.close?.()
 
   recordContinuationEntry(childId, {
@@ -6639,7 +7646,7 @@ export async function handoffSessionToAcp(ctx, agentsMap, {
   } catch (handoffErr) {
     const ledgerNow = lookupContinuationEntry(childId)
     if (ledgerNow && Number(ledgerNow.turn ?? 0) === 0 && !activeRuns.has(childId)) {
-      try { await deleteAcpSession(ctx, childId) } catch {}
+      try { await deleteAcpSession(ctx, childId, { permanent: true }) } catch {}
     }
     throw handoffErr
   }
@@ -6651,11 +7658,328 @@ export async function handoffSessionToAcp(ctx, agentsMap, {
     label: spec.name,
     model: started?.model || effectiveModel,
     reasoning: started?.reasoning || effectiveReasoning,
+    title: sessionTitle,
     bridgedTurns: initialBridge.bridge?.recentTurns?.length ?? 0,
     bridgedFiles: initialBridge.bridge?.keyFiles?.length ?? 0,
     hasBridge: Boolean(initialBridge.hasContent),
     started,
   }
+}
+
+/**
+ * Build `AgentOptions` for a freshly created DSH main session.
+ *
+ * `agentLoop.create(id, options, meta)` expects `AgentOptions` (`provider`, `model`,
+ * `reasoningEffort`, `maxTokens`, `subagentDepth`) as its SECOND argument. A new session has no
+ * recorded `model/selection`, so `AgentModel.current()` falls back to `options` — and returns
+ * `undefined` when `provider`/`model` are missing, making the first turn fail with
+ * `agent "..." has no provider/model`.
+ *
+ * Getters (instead of a snapshot) mirror `dsh-api-session-controller`, so a default-model switch
+ * while the agent is still starting is picked up rather than pinned to a stale route.
+ * Falls back to the host `llm` registry when `agentDefaultModel` is unavailable.
+ */
+export function buildDefaultAgentOptions(ctx) {
+  const readSelection = () => {
+    try {
+      const sel = ctx?.get?.('agentDefaultModel')?.currentSelection?.()
+      if (sel?.provider && sel?.model) return sel
+    } catch {}
+    return null
+  }
+  return {
+    get provider() {
+      return readSelection()?.provider ?? ''
+    },
+    get model() {
+      return readSelection()?.model ?? ''
+    },
+    get reasoningEffort() {
+      return readSelection()?.reasoningEffort
+    },
+  }
+}
+
+/**
+ * Reverse handoff: ACP session -> DSH native main session.
+ * Extracts a deterministic 6-slot ContextBridge + latest checkpoint diff + worktree info
+ * from an ACP session and delivers it either to an existing DSH main session (`targetSessionId`)
+ * or to a freshly created DSH main session via `ctx.get('agentLoop').create(...)`.
+ */
+export async function handoffAcpToDsh(ctx, {
+  childId: rawChildId = '',
+  targetSessionId: rawTargetId = '',
+  prompt = '',
+  cwd: explicitCwd = '',
+  // Explicit opt-in to deliver into a session that is neither the origin nor the parent.
+  allowAnyTarget = false,
+} = {}) {
+  const ledger = lookupContinuationEntry(rawChildId)
+  if (!ledger) {
+    throw new Error(`未找到该 ACP 会话记录 "${rawChildId || ''}"`)
+  }
+  const childId = ledger.childId
+  let bridgeSource = ctx?.sessions?.get?.(childId) || null
+  if (!bridgeSource) {
+    const cold = await readSourceSessionForHandoff(ctx, childId)
+    if (Array.isArray(cold?.events) && cold.events.length > 0) bridgeSource = cold.events
+  }
+  const built = bridgeSource
+    ? buildContextBridge(bridgeSource, -1, 16_000)
+    : { bridge: null, hasContent: false, throughSeq: -1 }
+  const digest = built?.hasContent ? formatBridgeDigest(built.bridge, { maxTurns: 6 }) : ''
+  const lastTurn = Number(ledger.turn) || 0
+  const diffs = (ledger.checkpointDiffs && typeof ledger.checkpointDiffs === 'object') ? ledger.checkpointDiffs : {}
+  const lastDiff = diffs[String(lastTurn)] || ledger.lastCheckpointDiff || null
+  const worktreePath = ledger.worktree?.path || ''
+  const repoCwd = String(explicitCwd ?? '').trim() || ledger.worktree?.repoRoot || ledger.cwd || resolveDefaultWorkspaceCwd(ctx)
+  const userNote = String(prompt ?? '').trim()
+
+  const summaryLines = [
+    '[从 ACP 会话移交回 DSH 主会话]',
+    `- 来源：${ledger.label || ledger.agentId || 'ACP'}（${childId}${ledger.model ? ` · ${ledger.model}` : ''}，共 ${lastTurn} 轮）`,
+    ledger.title ? `- 原标题：${ledger.title}` : '',
+    worktreePath ? `- 隔离 Worktree 路径：${worktreePath}（基线 ${(ledger.worktree?.baseSha || '').slice(0, 8)}）` : '',
+    lastDiff?.changed ? `- 最新变更（第 ${lastDiff.turn ?? lastTurn} 轮）：${lastDiff.stat}` : '',
+    lastDiff?.changed && Array.isArray(lastDiff.files) && lastDiff.files.length > 0
+      ? lastDiff.files.slice(0, 12).map(f => `  - ${f.status} ${f.path}`).join('\n')
+      : '',
+    digest ? `\n${digest}` : '',
+    `\n---\n${userNote || '请承接上方 ACP 会话的工作成果与进度，简要确认现状并继续推进下一步工作。'}`,
+  ].filter(Boolean)
+  const handoffText = summaryLines.join('\n')
+
+  const rawTopic = String(ledger.title || '').replace(/^(?:Antigravity|Google Antigravity|DSH-ACP|Codex|Claude Code|OpenCode|ZCode|MiniMax Code|CodeBuddy|Qoder|Gemini CLI|ACP)\s*·\s*/i, '').trim()
+  const dshTitle = buildHandoffSessionTitle({
+    label: 'DSH',
+    userPrompt: userNote,
+    sourceTitle: rawTopic,
+    firstRealUserText: built?.bridge?.recentTurns?.find(t => t.role === 'user')?.text || '',
+  })
+
+  const requestedTarget = String(rawTargetId ?? '').trim()
+  const agentsSvc = ctx?.get?.('agents')
+  const agentLoop = ctx?.get?.('agentLoop')
+
+  // Path A: deliver into an existing DSH main session
+  if (requestedTarget) {
+    // Never deliver into an ACP child session: `requestedTarget` comes from the client, and
+    // `agents.get()` would happily return another ACP child, letting one child's transcript be
+    // injected into an unrelated session.
+    if (requestedTarget.startsWith('session-acp-')) {
+      throw new Error('目标不能是 ACP 子会话，请选择 DSH 主会话。')
+    }
+    // Ownership guard: this child's transcript (bridge digest, diff, worktree path) may only be
+    // injected into the session it actually came from, unless the caller explicitly confirms an
+    // arbitrary target. Without this, any reachable session id could receive another session's
+    // content and trigger a model turn.
+    const knownOrigins = [ledger.handoffFromSessionId, ledger.parentSessionId]
+      .map(v => String(v ?? '').trim())
+      .filter(Boolean)
+    if (!allowAnyTarget && !knownOrigins.includes(requestedTarget)) {
+      throw new Error(
+        `目标会话 "${requestedTarget}" 不是该 ACP 会话的来源或父会话；如确需交回其他会话，请显式确认。`,
+      )
+    }
+    let targetAgent = agentsSvc?.get?.(requestedTarget) || null
+    if (!targetAgent && typeof agentLoop?.resume === 'function') {
+      // Host signature is `resume(ownerCtx, { resumeSessionId })` — passing a bare string makes
+      // `ownerCtx.effect` throw, which silently broke "return to the origin session" whenever
+      // the source main session was not live in memory (e.g. after a host restart).
+      try {
+        targetAgent = await agentLoop.resume(ctx, { resumeSessionId: requestedTarget })
+      } catch (resumeErr) {
+        ctx?.logger?.warn?.(`acp-hub: resume target session ${requestedTarget} failed: ${String(resumeErr?.message ?? resumeErr)}`)
+      }
+    }
+    if (targetAgent && typeof targetAgent.followup === 'function') {
+      // Defensive: a resumed session normally carries a recorded `model/selection`, but one that
+      // never ran a turn has none — pin the host default so the first turn cannot fail with
+      // `agent "..." has no provider/model`. `AgentModel.select` is a no-op when unchanged.
+      try {
+        const current = targetAgent?.model?.current?.()
+        if (!current?.provider || !current?.model) {
+          const fallback = ctx?.get?.('agentDefaultModel')?.currentSelection?.()
+          if (fallback?.provider && fallback?.model && typeof targetAgent?.model?.select === 'function') {
+            targetAgent.model.select(fallback)
+          }
+        }
+      } catch {}
+      targetAgent.followup({
+        id: makeId('acp-return'),
+        role: 'user',
+        content: text(handoffText),
+        source: { kind: 'user' },
+      })
+      try { await ctx?.sessions?.flush?.(targetAgent.session) } catch {}
+      return {
+        mode: 'existing',
+        targetSessionId: requestedTarget,
+        createdNew: false,
+        title: dshTitle,
+        cwd: repoCwd,
+        childId,
+        bridgedTurns: built?.bridge?.recentTurns?.length ?? 0,
+        bridgedFiles: built?.bridge?.keyFiles?.length ?? 0,
+        diffStat: lastDiff?.stat || '',
+        worktreePath,
+      }
+    }
+    throw new Error(`无法定位或唤醒目标 DSH 主会话 "${requestedTarget}"，请改用新建 DSH 主会话移交。`)
+  }
+
+  // Path B: create a brand-new native DSH main session
+  await ensureWorkspaceProject(ctx, repoCwd)
+  const agentPreset = await resolveDefaultAgentPresetId(ctx)
+  if (typeof agentLoop?.create === 'function') {
+    const newSessionId = `session-${randomUUID()}`
+    // `agentLoop.create(id, options, meta)`: `options` is `AgentOptions`, NOT session meta.
+    // A brand-new session has no recorded `model/selection`, and `AgentModel.current()` returns
+    // `undefined` unless `options.provider` AND `options.model` are both set — which made the
+    // first turn die with `agent "..." has no provider/model`.
+    // Getters (not a snapshot) mirror `dsh-api-session-controller` so the route stays live.
+    const createdAgent = await agentLoop.create(newSessionId, buildDefaultAgentOptions(ctx), {
+      cwd: repoCwd,
+      ...(agentPreset ? { agentPreset } : {}),
+    })
+    const createdSession = createdAgent?.session || ctx?.sessions?.get?.(newSessionId)
+    if (createdSession) {
+      setSessionTitle(ctx, createdSession, dshTitle)
+    }
+    if (typeof createdAgent?.followup === 'function') {
+      createdAgent.followup({
+        id: makeId('acp-return'),
+        role: 'user',
+        content: text(handoffText),
+        source: { kind: 'user' },
+      })
+    }
+    if (createdSession) {
+      try { await ctx?.sessions?.flush?.(createdSession) } catch {}
+    }
+    return {
+      mode: 'created',
+      targetSessionId: createdAgent?.id || newSessionId,
+      createdNew: true,
+      title: dshTitle,
+      cwd: repoCwd,
+      childId,
+      bridgedTurns: built?.bridge?.recentTurns?.length ?? 0,
+      bridgedFiles: built?.bridge?.keyFiles?.length ?? 0,
+      diffStat: lastDiff?.stat || '',
+      worktreePath,
+    }
+  }
+
+  // Fallback when `agentLoop` is unavailable (e.g. unit test / minimal host)
+  return {
+    mode: 'draft',
+    targetSessionId: '',
+    createdNew: false,
+    title: dshTitle,
+    cwd: repoCwd,
+    childId,
+    handoffText,
+    bridgedTurns: built?.bridge?.recentTurns?.length ?? 0,
+    bridgedFiles: built?.bridge?.keyFiles?.length ?? 0,
+    diffStat: lastDiff?.stat || '',
+    worktreePath,
+  }
+}
+
+/**
+ * Shared structured inspection helper used by both the `acp_inspect` model tool and
+ * `GET /api/acp-hub.inspect-session` for UI drawers (delegation card & right supervisor panel).
+ */
+export async function inspectAcpSession(ctx, rawChildId, { sections = null, turn = 0 } = {}) {
+  const ledger = lookupContinuationEntry(rawChildId)
+  if (!ledger) throw new Error(`未找到该 ACP 会话记录 "${rawChildId || ''}"`)
+  const childId = ledger.childId
+  const wanted = Array.isArray(sections) && sections.length > 0
+    ? new Set(sections.map(section => String(section).toLowerCase()))
+    : new Set(['status', 'diff', 'bridge', 'output'])
+  const pending = pendingPermissions.get(childId)?.size ?? 0
+  const running = activeRuns.has(childId)
+  // Approval wins over "running": a child waiting on a decision is blocked, and that
+  // is the state the parent has to act on.
+  const state = pending > 0 ? 'blocked' : (running ? 'running' : 'idle')
+  const requestedTurn = Number(turn)
+  const explicitTurn = Number.isFinite(requestedTurn) && requestedTurn > 0
+    ? Math.trunc(requestedTurn)
+    : 0
+  const lastTurn = explicitTurn || Number(ledger.turn) || 0
+  const diffs = (ledger.checkpointDiffs && typeof ledger.checkpointDiffs === 'object') ? ledger.checkpointDiffs : {}
+  // An explicitly requested turn must never fall back to another turn's diff.
+  const turnDiff = explicitTurn
+    ? (diffs[String(explicitTurn)] || null)
+    : (diffs[String(lastTurn)] || ledger.lastCheckpointDiff || null)
+  const out = {
+    childId,
+    state,
+    agentId: ledger.agentId || '',
+    label: ledger.label || '',
+    title: ledger.title || '',
+    model: ledger.model || '',
+    cwd: ledger.cwd || '',
+    turn: lastTurn,
+    pendingApproval: pending,
+    lastStopReason: ledger.lastStopReason || '',
+    lastTurnAt: Number(ledger.lastTurnAt) || 0,
+    checkpointPending: Boolean(ledger.checkpointPending),
+  }
+  if (ledger.worktree && typeof ledger.worktree === 'object') {
+    out.worktree = ledger.worktree
+    const wtStatus = summarizeWorktreeStatus(ledger.worktree)
+    if (wtStatus) out.worktreeStatus = wtStatus
+  }
+  if (ledger.lastClosingDecision && typeof ledger.lastClosingDecision === 'object') {
+    out.lastClosingDecision = ledger.lastClosingDecision
+  }
+  if (wanted.has('diff') && turnDiff) out.diff = turnDiff
+  if (wanted.has('bridge')) {
+    try {
+      let bridgeSource = ctx?.sessions?.get?.(childId) || null
+      if (!bridgeSource) {
+        const cold = await readSourceSessionForHandoff(ctx, childId)
+        if (Array.isArray(cold?.events) && cold.events.length > 0) bridgeSource = cold.events
+      }
+      if (bridgeSource) {
+        const built = buildContextBridge(bridgeSource, -1, 4000)
+        if (built?.hasContent) out.bridge = formatBridgeDigest(built.bridge, { maxTurns: 3 })
+      }
+    } catch {
+      // A missing or unreadable session log only costs the bridge section.
+    }
+  }
+  if (wanted.has('output')) {
+    const dir = resolveSessionTurnsDir(dshHomeRoot(), childId, { create: false })
+    let target = ''
+    if (dir) {
+      const direct = lastTurn > 0 ? join(dir, `turn-${lastTurn}-closing.md`) : ''
+      if (direct && existsSync(direct)) target = direct
+      if (!target && !explicitTurn) {
+        try {
+          const spillFiles = readdirSync(dir)
+            .filter(name => /^turn-\d+-closing\.md$/.test(name))
+            .sort((a, b) => Number(a.match(/\d+/)?.[0] ?? 0) - Number(b.match(/\d+/)?.[0] ?? 0))
+          if (spillFiles.length > 0) target = join(dir, spillFiles[spillFiles.length - 1])
+        } catch {
+          target = ''
+        }
+      }
+    }
+    if (target && existsSync(target)) {
+      try {
+        const raw = readFileSync(target, 'utf8')
+        out.outputPath = target
+        out.outputText = raw.length > 8000 ? raw.slice(0, 8000) : raw
+        out.outputTruncated = raw.length > 8000
+      } catch {
+        out.outputPath = target
+      }
+    }
+  }
+  return out
 }
 
 export function apply(ctx, config = {}) {
@@ -6704,7 +8028,42 @@ export function apply(ctx, config = {}) {
 
   reconcileAgentRegistrations()
 
+  // Auto-sync DSH desktop model additions/edits/removals (both built-in llm-* and third-party
+  // model-provider plugins like dsh-connect-workbuddy) into the `acp` profile, mirror live
+  // routes into `subagent-model-selection-settings`, and notify open UI clients via SSE.
+  let subagentSyncTimer = null
+  const scheduleSubagentSync = (reason = 'auto', delayMs = 800) => {
+    if (subagentSyncTimer) clearTimeout(subagentSyncTimer)
+    subagentSyncTimer = setTimeout(() => {
+      subagentSyncTimer = null
+      void syncSubagentAllowedModelsFromHost(ctx, { reason }).catch(() => {})
+    }, delayMs)
+    subagentSyncTimer?.unref?.()
+  }
+  const desktopProfileWatcher = watchDesktopModelsSync({
+    onSynced: (_res, reason) => {
+      invalidateDshAcpModels(reason)
+      scheduleSubagentSync(reason, 600)
+    },
+    logger: ctx.logger,
+  })
+  scheduleSubagentSync('startup', 2000)
+  const stopLlmServiceListener = typeof ctx.on === 'function'
+    ? ctx.on('internal/service', (serviceName) => {
+      if (serviceName !== 'llm' && serviceName !== 'agentDefaultModel') return
+      desktopProfileWatcher.syncNow(`service:${serviceName}`)
+      invalidateDshAcpModels(`service:${serviceName}`)
+      scheduleSubagentSync(`service:${serviceName}`, 800)
+    })
+    : null
+
   ctx.effect(() => () => {
+    if (subagentSyncTimer) {
+      clearTimeout(subagentSyncTimer)
+      subagentSyncTimer = null
+    }
+    try { desktopProfileWatcher.dispose() } catch {}
+    try { stopLlmServiceListener?.() } catch {}
     for (const [, disp] of perAgentDisposers) {
       try { disp.tool?.() } catch {}
       try { disp.cmd?.() } catch {}
@@ -6752,6 +8111,11 @@ export function apply(ctx, config = {}) {
           type: 'number',
           description: 'Optional hold window for batchId fan-in, in milliseconds (default 15000). Ignored without batchId.',
         },
+        isolation: {
+          type: 'string',
+          enum: ['none', 'worktree'],
+          description: "Optional. 'worktree' checks out a detached Git worktree under $DSH_HOME/acp-worktrees/ for this child so concurrent writers never collide on the same workspace tree.",
+        },
       },
     },
     output: makeActivationOutput('acp', 'ACP Agent', ''),
@@ -6787,6 +8151,7 @@ export function apply(ctx, config = {}) {
           agentsMap,
           batchId,
           contextMode: args?.contextMode === 'compact' ? 'compact' : 'none',
+          isolation: args?.isolation === 'worktree' ? 'worktree' : 'none',
         })
       } catch (startError) {
         // A member that never started must not keep the batch waiting for it.
@@ -6959,13 +8324,14 @@ export function apply(ctx, config = {}) {
 
   ctx.effect(() => ctx.tools.register({
     name: 'acp_delete_session',
-    description: 'Permanently delete an ACP child session (stop it, drop pending approvals, remove its ledger row and persisted history). Use to clean up broken or obsolete session-acp-* sessions. Irreversible.',
+    description: 'Delete an ACP child session (stop it, drop pending approvals, remove its ledger row and move persisted history into a 7-day restorable trash under $DSH_HOME/acp-trash). Pass permanent=true only when explicitly asked to destroy irreversibly.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       required: ['childId'],
       properties: {
         childId: { type: 'string', description: 'Target session-acp-* childId (or unambiguous prefix).' },
+        permanent: { type: 'boolean', description: 'Optional. If true, permanently delete without moving to trash (default false).' },
       },
     },
     output: {
@@ -6973,17 +8339,21 @@ export function apply(ctx, config = {}) {
         type: 'object',
         properties: {
           childId: { type: 'string' },
+          trashed: { type: 'boolean' },
+          trashId: { type: 'string' },
           removedLedger: { type: 'boolean' },
           removedDirs: { type: 'array', items: { type: 'string' } },
         },
       },
       render: (_args, value) => text(
-        `Deleted ACP session ${value.childId} (ledger row: ${value.removedLedger ? 'removed' : 'absent'}, ${value.removedDirs.length} history dir(s) removed).`,
+        value.trashed
+          ? `Moved ACP session ${value.childId} to 7-day trash (${value.trashId}, ${value.removedDirs.length} history dir(s) archived; restorable from ACP Hub).`
+          : `Permanently deleted ACP session ${value.childId} (ledger row: ${value.removedLedger ? 'removed' : 'absent'}, ${value.removedDirs.length} history dir(s) removed).`,
       ),
     },
     isConcurrencySafe: () => false,
     async execute(args) {
-      return deleteAcpSession(ctx, args?.childId)
+      return deleteAcpSession(ctx, args?.childId, { permanent: Boolean(args?.permanent) })
     },
   }), 'acp-hub: acp_delete_session tool')
 
@@ -7186,6 +8556,8 @@ export function apply(ctx, config = {}) {
           outputPath: { type: 'string' },
           outputText: { type: 'string' },
           outputTruncated: { type: 'boolean' },
+          worktree: { type: 'object' },
+          worktreeStatus: { type: 'object' },
         },
       },
       render: (_args, value) => {
@@ -7196,6 +8568,9 @@ export function apply(ctx, config = {}) {
         ]
         if (value.checkpointPending) lines.push('checkpoint: still committing this turn')
         if (value.title) lines.push(`title: ${value.title}`)
+        if (value.worktree?.path) {
+          lines.push(`worktree: ${value.worktree.path} (base ${(value.worktree.baseSha || '').slice(0, 8)})`)
+        }
         if (value.lastClosingDecision) {
           const decision = value.lastClosingDecision
           lines.push(
@@ -7219,95 +8594,61 @@ export function apply(ctx, config = {}) {
     },
     isConcurrencySafe: () => true,
     async execute(args) {
-      const ledger = lookupContinuationEntry(args?.childId)
-      if (!ledger) throw new Error(`未找到该 ACP 会话记录 "${args?.childId || ''}"`)
-      const childId = ledger.childId
-      const wanted = Array.isArray(args?.sections) && args.sections.length > 0
-        ? new Set(args.sections.map(section => String(section).toLowerCase()))
-        : new Set(['status', 'diff', 'bridge', 'output'])
-      const pending = pendingPermissions.get(childId)?.size ?? 0
-      const running = activeRuns.has(childId)
-      // Approval wins over "running": a child waiting on a decision is blocked, and that
-      // is the state the parent has to act on.
-      const state = pending > 0 ? 'blocked' : (running ? 'running' : 'idle')
-      const requestedTurn = Number(args?.turn)
-      const explicitTurn = Number.isFinite(requestedTurn) && requestedTurn > 0
-        ? Math.trunc(requestedTurn)
-        : 0
-      const lastTurn = explicitTurn || Number(ledger.turn) || 0
-      const diffs = (ledger.checkpointDiffs && typeof ledger.checkpointDiffs === 'object') ? ledger.checkpointDiffs : {}
-      // An explicitly requested turn must never fall back to another turn's diff.
-      const turnDiff = explicitTurn
-        ? (diffs[String(explicitTurn)] || null)
-        : (diffs[String(lastTurn)] || ledger.lastCheckpointDiff || null)
-      const out = {
-        childId,
-        state,
-        agentId: ledger.agentId || '',
-        label: ledger.label || '',
-        title: ledger.title || '',
-        model: ledger.model || '',
-        cwd: ledger.cwd || '',
-        turn: lastTurn,
-        pendingApproval: pending,
-        lastStopReason: ledger.lastStopReason || '',
-        lastTurnAt: Number(ledger.lastTurnAt) || 0,
-        checkpointPending: Boolean(ledger.checkpointPending),
-      }
-      if (ledger.lastClosingDecision && typeof ledger.lastClosingDecision === 'object') {
-        out.lastClosingDecision = ledger.lastClosingDecision
-      }
-      if (wanted.has('diff') && turnDiff) out.diff = turnDiff
-      if (wanted.has('bridge')) {
-        try {
-          let bridgeSource = ctx.sessions?.get?.(childId) || null
-          if (!bridgeSource) {
-            // Cold session (evicted, or the host restarted): read its log through the
-            // same helper handoff uses instead of reporting no summary at all.
-            const cold = await readSourceSessionForHandoff(ctx, childId)
-            if (Array.isArray(cold?.events) && cold.events.length > 0) bridgeSource = cold.events
-          }
-          if (bridgeSource) {
-            const built = buildContextBridge(bridgeSource, -1, 4000)
-            if (built?.hasContent) out.bridge = formatBridgeDigest(built.bridge, { maxTurns: 3 })
-          }
-        } catch {
-          // A missing or unreadable session log only costs the bridge section.
-        }
-      }
-      if (wanted.has('output')) {
-        const dir = resolveSessionTurnsDir(dshHomeRoot(), childId, { create: false })
-        let target = ''
-        if (dir) {
-          const direct = lastTurn > 0 ? join(dir, `turn-${lastTurn}-closing.md`) : ''
-          if (direct && existsSync(direct)) target = direct
-          // Only fall back to the latest spilled report when the caller did not pin a turn.
-          if (!target && !explicitTurn) {
-            try {
-              const spillFiles = readdirSync(dir)
-                .filter(name => /^turn-\d+-closing\.md$/.test(name))
-                .sort((a, b) => Number(a.match(/\d+/)?.[0] ?? 0) - Number(b.match(/\d+/)?.[0] ?? 0))
-              if (spillFiles.length > 0) target = join(dir, spillFiles[spillFiles.length - 1])
-            } catch {
-              target = ''
-            }
-          }
-        }
-        if (target && existsSync(target)) {
-          try {
-            const raw = readFileSync(target, 'utf8')
-            out.outputPath = target
-            out.outputText = raw.length > 8000 ? raw.slice(0, 8000) : raw
-            out.outputTruncated = raw.length > 8000
-          } catch {
-            // The report expired between listing and reading; the path stays useful.
-            out.outputPath = target
-          }
-        }
-      }
-      return out
+      return inspectAcpSession(ctx, args?.childId, {
+        sections: args?.sections,
+        turn: args?.turn,
+      })
     },
   }), 'acp-hub: acp_inspect tool')
+
+  ctx.effect(() => ctx.tools.register({
+    name: 'handoff_from_acp',
+    description: 'Hand off an ACP session back into a native DSH main session (creating a new DSH main session by default, or delivering into an existing targetSessionId), carrying its 6-slot ContextBridge summary, latest diff, and worktree path.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['childId'],
+      properties: {
+        childId: { type: 'string', description: 'Source session-acp-* id (or unambiguous prefix).' },
+        targetSessionId: { type: 'string', description: 'Optional existing DSH main session id to deliver into; omit to create a new native DSH main session. By default it must be the origin or parent session of this ACP child.' },
+        allowAnyTarget: { type: 'boolean', description: 'Set true only to deliberately deliver into a session that is neither the origin nor the parent of this ACP child.' },
+        prompt: { type: 'string', description: 'Optional follow-up instruction for the receiving DSH main session.' },
+        cwd: { type: 'string', description: 'Optional working directory override for the DSH main session.' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          mode: { type: 'string' },
+          targetSessionId: { type: 'string' },
+          createdNew: { type: 'boolean' },
+          title: { type: 'string' },
+          cwd: { type: 'string' },
+          childId: { type: 'string' },
+          bridgedTurns: { type: 'number' },
+          bridgedFiles: { type: 'number' },
+          diffStat: { type: 'string' },
+          worktreePath: { type: 'string' },
+        },
+      },
+      render: (_args, value) => text(
+        value.targetSessionId
+          ? `Handed off ${value.childId} back to DSH session ${value.targetSessionId} (${value.createdNew ? 'new' : 'existing'}, title: "${value.title}", bridged ${value.bridgedTurns} turn(s), ${value.bridgedFiles} file(s)${value.diffStat ? `, diff: ${value.diffStat}` : ''}).`
+          : `Prepared return handoff from ${value.childId} (${value.bridgedTurns} turn(s), ${value.bridgedFiles} file(s)).`,
+      ),
+    },
+    isConcurrencySafe: () => false,
+    async execute(args) {
+      return handoffAcpToDsh(ctx, {
+        childId: args?.childId,
+        targetSessionId: args?.targetSessionId,
+        prompt: args?.prompt,
+        cwd: args?.cwd,
+        allowAnyTarget: args?.allowAnyTarget === true,
+      })
+    },
+  }), 'acp-hub: handoff_from_acp tool')
 
   if (typeof ctx.commands?.register === 'function') {
     ctx.effect(() => ctx.commands.register({
@@ -7440,6 +8781,7 @@ export function apply(ctx, config = {}) {
       generation: Number(active?.generation ?? rec?.generation ?? 1),
       standalone: Boolean(rec?.standalone),
       cwd: rec?.cwd ?? '',
+      worktree: rec?.worktree && typeof rec.worktree === 'object' ? rec.worktree : null,
       location: rec?.location === 'ad-hoc' ? 'ad-hoc' : 'project',
       turn,
       round: active?.round ?? turn,
@@ -7527,8 +8869,24 @@ export function apply(ctx, config = {}) {
                 cleanup()
                 return
               }
+              // Hub-wide events must reach the client under their own name. Without these
+              // branches they fall through to the generic `snapshot` branch below, so the
+              // client's `catalog-invalidated` / trash handlers would never fire.
+              if (ev.type === 'catalog-invalidated') {
+                safeSend('catalog-invalidated', { agentId: ev.agentId, reason: ev.reason, at: ev.at })
+                return
+              }
+              if (ev.type === 'trash-updated' || ev.type === 'session-restored') {
+                safeSend(ev.type, {
+                  childId: ev.childId,
+                  trashId: ev.trashId,
+                  purged: ev.purged,
+                  at: ev.at,
+                })
+                return
+              }
               if (ev.type === 'session-deleted' && ev.childId) {
-                safeSend('session-deleted', { childId: ev.childId, at: ev.at })
+                safeSend('session-deleted', { childId: ev.childId, trashed: ev.trashed, trashId: ev.trashId, at: ev.at })
                 return
               }
               if (ev.childId) {
@@ -7644,6 +9002,7 @@ export function apply(ctx, config = {}) {
           status: r.status || 'working',
         })),
         recentSessions: buildAllSessionsSnapshot(16),
+        trashCount: listTrashedAcpSessions().length,
         hostMcpCandidates: discoverRawHostDshMcpServers(ctx).map(srv => ({
           id: normalizeAcpServerName(srv.name),
           name: srv.name,
@@ -7974,7 +9333,20 @@ export function apply(ctx, config = {}) {
       methods: ['GET'],
       requestBody: 'buffered',
       fetch: async (request) => {
-        const id = (new URL(request.url, 'http://acp-hub.invalid').searchParams.get('id') ?? '').trim().toLowerCase()
+        const url = new URL(request.url, 'http://acp-hub.invalid')
+        const childId = (url.searchParams.get('childId') ?? '').trim()
+        if (childId && !url.searchParams.get('id')) {
+          const rawSections = (url.searchParams.get('sections') ?? '').trim()
+          const sections = rawSections ? rawSections.split(',').map(s => s.trim()).filter(Boolean) : null
+          const turn = Number(url.searchParams.get('turn') ?? 0) || 0
+          try {
+            const data = await inspectAcpSession(ctx, childId, { sections, turn })
+            return jsonResponse(200, { ok: true, inspect: data })
+          } catch (error) {
+            return jsonResponse(200, { ok: false, error: String(error?.message ?? error) })
+          }
+        }
+        const id = (url.searchParams.get('id') ?? '').trim().toLowerCase()
         const spec = agentsMap.get(id)
         if (!spec) return jsonResponse(200, { ok: false, error: `未知 ACP 智能体: ${id}` })
         try {
@@ -8332,6 +9704,85 @@ export function apply(ctx, config = {}) {
       },
     },
     {
+      path: '/api/acp-hub.handoff-to-dsh',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        const body = await readJsonBody(request)
+        const childId = typeof body?.childId === 'string' ? body.childId.trim() : ''
+        if (!childId) return jsonResponse(200, { ok: false, error: 'missing childId' })
+        try {
+          const result = await handoffAcpToDsh(ctx, {
+            childId,
+            targetSessionId: typeof body?.targetSessionId === 'string' ? body.targetSessionId : '',
+            prompt: typeof body?.prompt === 'string' ? body.prompt : '',
+            cwd: typeof body?.cwd === 'string' ? body.cwd : '',
+            allowAnyTarget: body?.allowAnyTarget === true,
+          })
+          return jsonResponse(200, { ok: true, ...result })
+        } catch (error) {
+          return jsonResponse(200, { ok: false, error: String(error?.message ?? error) })
+        }
+      },
+    },
+    {
+      path: '/api/acp-hub.inspect-session',
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        const url = new URL(request.url, 'http://acp-hub.invalid')
+        const childId = (url.searchParams.get('childId') ?? '').trim()
+        if (!childId) return jsonResponse(200, { ok: false, error: 'missing childId' })
+        const rawSections = (url.searchParams.get('sections') ?? '').trim()
+        const sections = rawSections ? rawSections.split(',').map(s => s.trim()).filter(Boolean) : null
+        const turn = Number(url.searchParams.get('turn') ?? 0) || 0
+        try {
+          const data = await inspectAcpSession(ctx, childId, { sections, turn })
+          return jsonResponse(200, { ok: true, inspect: data })
+        } catch (error) {
+          return jsonResponse(200, { ok: false, error: String(error?.message ?? error) })
+        }
+      },
+    },
+    {
+      path: '/api/acp-hub.trash',
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: async () => jsonResponse(200, { ok: true, items: listTrashedAcpSessions() }),
+    },
+    {
+      path: '/api/acp-hub.trash-restore',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        const body = await readJsonBody(request)
+        const trashId = typeof body?.trashId === 'string' ? body.trashId.trim() : ''
+        if (!trashId) return jsonResponse(200, { ok: false, error: 'missing trashId' })
+        try {
+          const result = await restoreTrashedAcpSession(ctx, trashId)
+          return jsonResponse(200, { ok: true, ...result })
+        } catch (error) {
+          return jsonResponse(200, { ok: false, error: String(error?.message ?? error) })
+        }
+      },
+    },
+    {
+      path: '/api/acp-hub.trash-purge',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        const body = await readJsonBody(request)
+        const trashId = typeof body?.trashId === 'string' ? body.trashId.trim() : ''
+        if (!trashId) return jsonResponse(200, { ok: false, error: 'missing trashId' })
+        try {
+          const result = await purgeTrashedAcpSession(ctx, trashId)
+          return jsonResponse(200, { ok: true, ...result })
+        } catch (error) {
+          return jsonResponse(200, { ok: false, error: String(error?.message ?? error) })
+        }
+      },
+    },
+    {
       path: '/api/acp-hub.delete-session',
       methods: ['POST'],
       requestBody: 'buffered',
@@ -8340,7 +9791,7 @@ export function apply(ctx, config = {}) {
         const childId = typeof body?.childId === 'string' ? body.childId.trim() : ''
         if (!childId) return jsonResponse(200, { ok: false, error: 'missing childId' })
         try {
-          const result = await deleteAcpSession(ctx, childId)
+          const result = await deleteAcpSession(ctx, childId, { permanent: Boolean(body?.permanent) })
           return jsonResponse(200, { ok: true, ...result })
         } catch (error) {
           return jsonResponse(200, { ok: false, error: String(error?.message ?? error) })
@@ -8354,7 +9805,8 @@ export function apply(ctx, config = {}) {
       fetch: async () => {
         try {
           const result = syncDesktopModelsToAcpProfile()
-          return jsonResponse(200, { ok: true, ...result })
+          const subagent = await syncSubagentAllowedModelsFromHost(ctx, { reason: 'manual' }).catch(() => null)
+          return jsonResponse(200, { ok: true, ...result, ...(subagent ? { subagent } : {}) })
         } catch (error) {
           return jsonResponse(200, { ok: false, error: String(error?.message ?? error) })
         }

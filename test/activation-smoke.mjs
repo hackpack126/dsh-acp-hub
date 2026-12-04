@@ -12,9 +12,15 @@
  *      tool / command / HTTP route registers.
  */
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+
+// Isolate DSH_HOME so running apply() in tests NEVER scans or modifies the user's real ~/.dsh/!
+const prevDshHome = process.env.DSH_HOME
+const tmpDshHome = mkdtempSync(join(tmpdir(), 'dsh-acp-activation-'))
+process.env.DSH_HOME = tmpDshHome
 
 const rootDir = dirname(dirname(fileURLToPath(import.meta.url)))
 const indexPath = join(rootDir, 'index.js')
@@ -138,7 +144,7 @@ const activationCounts = {
   commands: registered.commands.length,
   routes: registered.routes.length,
 }
-for (const required of ['delegate_acp', 'list_acp_agents', 'handoff_to_acp', 'acp_set_model', 'acp_hibernate', 'acp_checkpoints', 'acp_delete_session', 'acp_inspect']) {
+for (const required of ['delegate_acp', 'list_acp_agents', 'handoff_to_acp', 'handoff_from_acp', 'acp_set_model', 'acp_hibernate', 'acp_checkpoints', 'acp_delete_session', 'acp_inspect']) {
   assert.ok(toolNames.includes(required), `tool "${required}" must register (got: ${toolNames.join(', ')})`)
 }
 
@@ -158,6 +164,11 @@ assert.deepEqual(
 )
 assert.equal(delegateProps.batchId?.type, 'string', 'delegate_acp must expose batchId for fan-in')
 assert.equal(delegateProps.batchWindowMs?.type, 'number', 'delegate_acp must expose batchWindowMs')
+assert.deepEqual(
+  delegateProps.isolation?.enum,
+  ['none', 'worktree'],
+  'delegate_acp must expose optional git worktree isolation',
+)
 
 const inspectTool = registered.tools.find(t => t.name === 'acp_inspect')
 assert.deepEqual(inspectTool?.parameters?.required, ['childId'], 'acp_inspect must require childId')
@@ -168,6 +179,8 @@ assert.equal(
   'function',
   'acp_inspect must render a human-readable digest',
 )
+
+const firstApplyRoutes = registered.routes.slice()
 
 // `legacy` must stay a legal configuration: a throw here would disable the bundle.
 let legacyApplyError = null
@@ -180,10 +193,24 @@ try {
 assert.equal(legacyApplyError, null, `apply({settlement:{mode:'legacy'}}) must not throw: ${String(legacyApplyError?.message ?? legacyApplyError)}`)
 
 assert.ok(registered.commands.length >= 1, 'at least one slash command must register')
-assert.ok(registered.routes.length >= 15, `expected >=15 HTTP routes, got ${registered.routes.length}`)
-for (const route of registered.routes) {
+assert.ok(firstApplyRoutes.length >= 15, `expected >=15 HTTP routes, got ${firstApplyRoutes.length}`)
+const seenRoutePaths = new Set()
+for (const route of firstApplyRoutes) {
   assert.ok(typeof route.path === 'string' && route.path.startsWith('/api/acp-hub'), `bad route path: ${route.path}`)
   assert.equal(typeof route.fetch, 'function', `route ${route.path} must expose fetch()`)
+  assert.equal(seenRoutePaths.has(route.path), false, `duplicate HTTP route registered: ${route.path}`)
+  seenRoutePaths.add(route.path)
+}
+for (const requiredRoute of [
+  '/api/acp-hub.inspect',
+  '/api/acp-hub.inspect-session',
+  '/api/acp-hub.handoff',
+  '/api/acp-hub.handoff-to-dsh',
+  '/api/acp-hub.trash',
+  '/api/acp-hub.trash-restore',
+  '/api/acp-hub.trash-purge',
+]) {
+  assert.ok(seenRoutePaths.has(requiredRoute), `expected HTTP route "${requiredRoute}" to be registered`)
 }
 
 /* ------------------------------------------------------------------ */
@@ -216,3 +243,7 @@ console.log(
   `ACTIVATION_SMOKE_OK: tools=${activationCounts.tools}, commands=${activationCounts.commands}, `
   + `routes=${activationCounts.routes}, schemaTypeArrays=${typeArrays.length}`,
 )
+
+if (prevDshHome === undefined) delete process.env.DSH_HOME
+else process.env.DSH_HOME = prevDshHome
+try { rmSync(tmpDshHome, { recursive: true, force: true }) } catch {}

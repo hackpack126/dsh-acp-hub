@@ -41,7 +41,41 @@ window.__ModuleLoader__.load({
     const API_DEBUG_COMPOSER = '/api/acp-hub.debug-composer'
     const API_EVENTS = '/api/acp-hub.events'
     const API_HANDOFF = '/api/acp-hub.handoff'
+    const API_HANDOFF_TO_DSH = '/api/acp-hub.handoff-to-dsh'
+    const API_INSPECT_SESSION = '/api/acp-hub.inspect-session'
+    const API_TRASH = '/api/acp-hub.trash'
+    const API_TRASH_RESTORE = '/api/acp-hub.trash-restore'
+    const API_TRASH_PURGE = '/api/acp-hub.trash-purge'
     const API_DELETE_SESSION = '/api/acp-hub.delete-session'
+
+    async function refreshHostSessionsList(sessionsSvc) {
+      if (!sessionsSvc) return
+      try {
+        if (typeof sessionsSvc.refresh === 'function') {
+          await sessionsSvc.refresh()
+          return
+        }
+        if (typeof sessionsSvc.refreshList === 'function') {
+          await sessionsSvc.refreshList()
+        }
+      } catch {}
+    }
+
+    async function openHostSession(workspace, sessionsSvc, target) {
+      if (!workspace?.openSession || !target) return false
+      try {
+        workspace.openSession(target)
+        return true
+      } catch {
+        try {
+          await refreshHostSessionsList(sessionsSvc)
+          workspace.openSession(target)
+          return true
+        } catch {
+          return false
+        }
+      }
+    }
 
     const SESSION_STATUS_META = {
       working: { label: '运行中', cls: 'acpStWorking' },
@@ -413,6 +447,15 @@ window.__ModuleLoader__.load({
       '.acpTurnTailFiles{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px}',
       '.acpTurnFileBtn{display:inline-flex;align-items:center;gap:4px;max-width:260px;padding:1px 7px;border:1px solid var(--dsw-alias-border-l2);border-radius:6px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
       '.acpTurnFileBtn:hover{border-color:var(--dsw-static-deepseek-500, #4176e6);color:var(--dsw-alias-state-business-primary, #4176e6)}',
+      '.acpWorktreePill{display:inline-flex;align-items:center;gap:3px;padding:0 6px;border-radius:999px;border:1px solid rgba(16,185,129,.35);background:rgba(16,185,129,.09);color:#059669;font-size:10px;line-height:16px;font-weight:600;white-space:nowrap}',
+      '.acpInspectDrawer{margin-top:6px;padding:10px 11px;border:1px solid var(--dsw-alias-border-l2);border-radius:9px;background:var(--dsw-alias-bg-layer-1, var(--dsw-alias-bg-base));color:var(--dsw-alias-label-primary);font-size:11.5px;line-height:17px}',
+      '.acpInspectHead{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:7px;font-weight:600}',
+      '.acpInspectTabs{display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin-bottom:7px}',
+      '.acpInspectTab{height:24px;padding:0 8px;border:1px solid var(--dsw-alias-border-l2);border-radius:6px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-secondary);font:inherit;font-size:11px;cursor:pointer}',
+      '.acpInspectTabActive{border-color:var(--dsw-static-deepseek-500, #4176e6);background:rgba(65,118,230,.1);color:var(--dsw-alias-state-business-primary, #4176e6);font-weight:600}',
+      '.acpInspectPre{margin:0;padding:8px 9px;max-height:240px;overflow:auto;border:1px solid var(--dsw-alias-border-l1);border-radius:7px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;line-height:16px;white-space:pre-wrap;word-break:break-word}',
+      '.acpTrashBox{margin-top:10px;padding-top:10px;border-top:1px solid var(--dsw-alias-border-l2)}',
+      '.acpTrashRow{display:flex;flex-direction:column;gap:4px;padding:7px 8px;border-radius:8px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-base);margin-top:5px}',
       '@media (max-width:980px){.acpInspectorSplit{grid-template-columns:minmax(0,1fr)}.acpInspColBody{max-height:none}}',
       '@media (max-width:880px){.acpHubPage{flex-direction:column}.acpHubRail{flex:0 0 auto;width:100%;max-height:38%;border-right:none;border-bottom:1px solid var(--dsw-alias-border-l2)}.acpHubGrid,.acpHubRadioGroup{grid-template-columns:minmax(0,1fr)}}',
     ].join('')
@@ -482,9 +525,33 @@ window.__ModuleLoader__.load({
 
     const UNIFIED_CATALOG_TTL_MS = 90_000
     let unifiedCatalogCache = { engines: null, fetchedAt: 0, inflight: null }
+    const catalogInvalidationListeners = new Set()
 
-    function invalidateUnifiedCatalogCache() {
+    function subscribeCatalogInvalidation(fn) {
+      catalogInvalidationListeners.add(fn)
+      return () => catalogInvalidationListeners.delete(fn)
+    }
+
+    function invalidateUnifiedCatalogCache(detail = null) {
       unifiedCatalogCache = { engines: null, fetchedAt: 0, inflight: null }
+      for (const fn of Array.from(catalogInvalidationListeners)) {
+        try { fn(detail) } catch {}
+      }
+    }
+
+    /* Trash invalidation channel: SSE `trash-updated` / `session-restored` must reach the
+     * settings panel, otherwise its count/list stay stale after auto-prune or another window. */
+    const trashInvalidationListeners = new Set()
+
+    function subscribeTrashInvalidation(fn) {
+      trashInvalidationListeners.add(fn)
+      return () => trashInvalidationListeners.delete(fn)
+    }
+
+    function notifyTrashInvalidation(detail = null) {
+      for (const fn of Array.from(trashInvalidationListeners)) {
+        try { fn(detail) } catch {}
+      }
     }
 
     async function fetchUnifiedCatalogCached(force = false) {
@@ -565,6 +632,13 @@ window.__ModuleLoader__.load({
           draftTextBySession.delete(payload.childId)
           queuedPromptBySession.delete(payload.childId)
           notify()
+          if (payload.trashed) notifyTrashInvalidation(payload)
+        } else if (eventName === 'catalog-invalidated') {
+          invalidateUnifiedCatalogCache({ ...(payload && typeof payload === 'object' ? payload : {}), source: 'sse' })
+        } else if (eventName === 'trash-updated' || eventName === 'session-restored') {
+          // Auto-prune, another window's restore/purge, etc. Without this the trash panel keeps
+          // showing a stale count and list until the next unrelated refresh.
+          notifyTrashInvalidation(payload)
         }
       }
 
@@ -2505,7 +2579,17 @@ window.__ModuleLoader__.load({
             await loadUnifiedCatalog(true)
           }
         })()
-        return () => { alive = false }
+        const unsubscribe = subscribeCatalogInvalidation(() => {
+          if (!alive) return
+          // Reasoning tiers are cached per model; a stale tier could be submitted for a model
+          // that no longer exists.
+          setPerModelReasoning({})
+          void loadUnifiedCatalog(true)
+        })
+        return () => {
+          alive = false
+          unsubscribe()
+        }
       }, [loadUnifiedCatalog])
 
       // Last-resort picker source: the session's own agent catalog.
@@ -3109,6 +3193,121 @@ window.__ModuleLoader__.load({
       return {}
     }
 
+    function AcpInspectDrawer({ childId, open = true, onClose, compact = false }) {
+      const [loading, setLoading] = React.useState(false)
+      const [data, setData] = React.useState(null)
+      const [err, setErr] = React.useState('')
+      const [tab, setTab] = React.useState('summary')
+      const [tick, setTick] = React.useState(0)
+
+      React.useEffect(() => {
+        if (!open || !childId) return undefined
+        let alive = true
+        setLoading(true)
+        setErr('')
+        void request(`${API_INSPECT_SESSION}?childId=${encodeURIComponent(childId)}`)
+          .then((res) => {
+            if (!alive) return
+            setData(res?.inspect || null)
+          })
+          .catch((fetchErr) => {
+            if (!alive) return
+            setErr(String(fetchErr?.message ?? fetchErr))
+          })
+          .finally(() => {
+            if (alive) setLoading(false)
+          })
+        return () => { alive = false }
+      }, [open, childId, tick])
+
+      if (!open || !childId) return null
+
+      const diff = data?.diff || null
+      const wt = data?.worktree || null
+      const wtStatus = data?.worktreeStatus || null
+      const decision = data?.lastClosingDecision || null
+
+      return h('div', {
+        className: 'acpInspectDrawer',
+        onClick: e => e.stopPropagation(),
+      },
+      h('div', { className: 'acpInspectHead' },
+        h('span', null, `结构化检视 · ${childId.slice(12, 20) || childId.slice(0, 12)}`),
+        h('div', { style: { display: 'inline-flex', gap: '4px' } },
+          h('button', {
+            type: 'button',
+            className: 'acpHubBtn acpHubBtnXs',
+            disabled: loading,
+            onClick: () => setTick(t => t + 1),
+          }, loading ? '加载中…' : '刷新'),
+          onClose
+            ? h('button', {
+              type: 'button',
+              className: 'acpHubBtn acpHubBtnXs',
+              onClick: onClose,
+            }, '收起')
+            : null)),
+      h('div', { className: 'acpInspectTabs' },
+        h('button', {
+          type: 'button',
+          className: `acpInspectTab${tab === 'summary' ? ' acpInspectTabActive' : ''}`,
+          onClick: () => setTab('summary'),
+        }, '状态与 Diff'),
+        h('button', {
+          type: 'button',
+          className: `acpInspectTab${tab === 'bridge' ? ' acpInspectTabActive' : ''}`,
+          onClick: () => setTab('bridge'),
+        }, '上下文摘要'),
+        h('button', {
+          type: 'button',
+          className: `acpInspectTab${tab === 'output' ? ' acpInspectTabActive' : ''}`,
+          onClick: () => setTab('output'),
+        }, data?.outputPath ? '完整报告 ✓' : '完整报告')),
+      err ? h('div', { className: 'acpHubAlertErr', style: { marginBottom: '6px' } }, err) : null,
+      loading && !data
+        ? h('div', { className: 'acpHubHint' }, '正在读取结构化检视数据…')
+        : null,
+      data && tab === 'summary'
+        ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px' } },
+          h('div', { className: 'acpHubHint' },
+            `状态：${data.state || 'idle'} · 轮次：R${data.turn ?? 0}`
+            + `${data.lastStopReason ? ` · 停止原因：${data.lastStopReason}` : ''}`
+            + `${data.pendingApproval > 0 ? ` · 待审批 ${data.pendingApproval}` : ''}`),
+          wt?.path
+            ? h('div', { className: 'acpHubHint', style: { wordBreak: 'break-all' } },
+              `隔离 Worktree：${wt.path}（基线 ${(wt.baseSha || '').slice(0, 8)}`
+              + `${wtStatus ? (wtStatus.exists ? ` · ${wtStatus.changed ? `${wtStatus.fileCount ?? (wtStatus.files || []).length} 个未提交变更` : '工作树干净'}` : ' · 已清理') : ''}）`)
+            : null,
+          decision
+            ? h('div', { className: 'acpHubHint' },
+              `结案判定：step=${decision.step ?? 0} · toolCalls=${decision.toolCallsInFinalStep ?? 0} · turnWork=${decision.turnToolWork ? 'yes' : 'no'} · chars=${decision.textChars ?? 0}${decision.fallback ? ' · 已补 Bridge 摘要' : ''}`)
+            : null,
+          diff?.stat
+            ? h('div', null,
+              h('div', { style: { fontWeight: 600, marginBottom: '3px' } }, `第 ${diff.turn ?? data.turn ?? 0} 轮 Diff：${diff.stat}`),
+              Array.isArray(diff.files) && diff.files.length > 0
+                ? h('pre', { className: 'acpInspectPre', style: compact ? { maxHeight: '140px' } : undefined },
+                  diff.files.slice(0, 20).map(f => `${f.status}  ${f.path}`).join('\n'))
+                : null)
+            : h('div', { className: 'acpHubHint' }, data.checkpointPending ? '本轮快照正在提交中…' : '暂无本轮文件变更记录。'))
+        : null,
+      data && tab === 'bridge'
+        ? (data.bridge
+          ? h('pre', { className: 'acpInspectPre', style: compact ? { maxHeight: '180px' } : undefined }, data.bridge)
+          : h('div', { className: 'acpHubHint' }, '暂无可提取的 ContextBridge 摘要。'))
+        : null,
+      data && tab === 'output'
+        ? (data.outputText
+          ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+            data.outputPath
+              ? h('div', { className: 'acpHubHint', style: { wordBreak: 'break-all' } },
+                `落盘路径：${data.outputPath}${data.outputTruncated ? '（预览前 8000 字）' : ''}`)
+              : null,
+            h('pre', { className: 'acpInspectPre', style: compact ? { maxHeight: '200px' } : undefined }, data.outputText))
+          : h('div', { className: 'acpHubHint' }, '本轮未触发长文落盘（答复已完整保留在会话与回执中）。'))
+        : null)
+    }
+
     function AcpAgentCall({ toolName, phase, block, useSessions, useSessionStatus }) {
       ensureStylesInjected()
       const meta = phase === 'result' && block?.meta && typeof block.meta === 'object' ? block.meta : {}
@@ -3159,6 +3358,7 @@ window.__ModuleLoader__.load({
       const timing = summary?.projectionValues?.subagentTiming
       const [stopping, setStopping] = React.useState(false)
       const [resolvingPerm, setResolvingPerm] = React.useState(false)
+      const [inspectOpen, setInspectOpen] = React.useState(false)
 
       const onResolvePerm = async (e, decision, optionId = '') => {
         e.stopPropagation()
@@ -3242,6 +3442,12 @@ window.__ModuleLoader__.load({
             h('span', { className: 'acpAgentName' },
               label,
               h('span', { className: 'acpAgentBadge' }, phaseBadge),
+              (liveSession?.worktree?.path || callArgs.isolation === 'worktree')
+                ? h('span', {
+                  className: 'acpWorktreePill',
+                  title: liveSession?.worktree?.path || '已启用 Git Worktree 隔离',
+                }, 'Worktree')
+                : null,
               pendingPerm
                 ? h('span', { className: 'acpStBadge acpStBlocked' },
                   h('span', { className: 'acpStDot', 'aria-hidden': 'true' }), '待审批')
@@ -3256,6 +3462,18 @@ window.__ModuleLoader__.load({
                 running && !pendingPerm ? h('span', { className: 'acpAgentPulse', 'aria-hidden': 'true' }) : null,
                 activity),
               duration ? h('span', { className: 'acpAgentDuration' }, `累计 ${duration}`) : null))),
+          childId
+            ? h('button', {
+              type: 'button',
+              className: 'acpHubBtn acpHubBtnSm',
+              style: { flex: 'none' },
+              onClick: (e) => {
+                e.stopPropagation()
+                setInspectOpen(v => !v)
+              },
+              title: '展开结构化检视抽屉（状态、Diff、Bridge 摘要与完整结案报告）',
+            }, inspectOpen ? '收起检视' : '检视')
+            : null,
           running && childId
             ? h('button', {
               type: 'button',
@@ -3282,6 +3500,14 @@ window.__ModuleLoader__.load({
                 disabled: resolvingPerm,
                 onClick: e => void onResolvePerm(e, 'reject'),
               }, '拒绝')))
+          : null,
+        inspectOpen && childId
+          ? h(AcpInspectDrawer, {
+            childId,
+            open: true,
+            compact: true,
+            onClose: () => setInspectOpen(false),
+          })
           : null)
     }
 
@@ -3945,6 +4171,11 @@ window.__ModuleLoader__.load({
       const [catalogs, setCatalogs] = React.useState({})
       const [inspections, setInspections] = React.useState({})
       const [recentSessions, setRecentSessions] = React.useState([])
+      const [trashItems, setTrashItems] = React.useState([])
+      const [trashCount, setTrashCount] = React.useState(0)
+      const [trashOpen, setTrashOpen] = React.useState(false)
+      const [trashBusyId, setTrashBusyId] = React.useState('')
+      const [confirmPurgeAll, setConfirmPurgeAll] = React.useState(false)
       const [followupTarget, setFollowupTarget] = React.useState('')
       const [followupPrompt, setFollowupPrompt] = React.useState('')
       const [followupSending, setFollowupSending] = React.useState(false)
@@ -3998,6 +4229,31 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
+      // Guards against out-of-order responses (rapid refresh clicks) and setState after unmount.
+      // Reset to true on mount so React StrictMode double-invoke does not leave it stuck false.
+      const trashSeqRef = React.useRef(0)
+      const trashAliveRef = React.useRef(true)
+      React.useEffect(() => {
+        trashAliveRef.current = true
+        return () => { trashAliveRef.current = false }
+      }, [])
+
+      const loadTrash = React.useCallback(async () => {
+        const seq = ++trashSeqRef.current
+        try {
+          const res = await request(API_TRASH)
+          if (seq !== trashSeqRef.current || !trashAliveRef.current) return
+          const items = Array.isArray(res?.items) ? res.items : []
+          setTrashItems(items)
+          setTrashCount(items.length)
+          // An armed "confirm purge all" must not survive a list that no longer has entries.
+          if (items.length === 0) setConfirmPurgeAll(false)
+        } catch (trashErr) {
+          if (seq !== trashSeqRef.current || !trashAliveRef.current) return
+          setError(String(trashErr?.message ?? trashErr))
+        }
+      }, [])
+
       const loadAll = React.useCallback(async (preferId) => {
         setError('')
         try {
@@ -4011,6 +4267,7 @@ window.__ModuleLoader__.load({
           setPromptBudget(stateBody.promptBudget || null)
           setActiveRuns(stateBody.activeRuns || [])
           setRecentSessions(stateBody.recentSessions || [])
+          if (typeof stateBody.trashCount === 'number') setTrashCount(stateBody.trashCount)
           setHostMcps(stateBody.hostMcpCandidates || [])
           setPresets(presetsBody.presets || [])
           setSelectedId((prev) => {
@@ -4023,8 +4280,46 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
+      React.useEffect(() => {
+        if (trashOpen) void loadTrash()
+      }, [trashOpen, loadTrash])
+
+      // Keep the trash panel live: auto-prune and other windows fire `trash-updated` /
+      // `session-restored` over SSE.
+      React.useEffect(() => subscribeTrashInvalidation(() => { void loadTrash() }), [loadTrash])
+
       React.useEffect(() => { void loadAll() }, [loadAll])
       React.useEffect(() => (bus ? bus.subscribe(() => void loadAll()) : undefined), [bus, loadAll])
+      React.useEffect(() => subscribeCatalogInvalidation((detail) => {
+        // Local invalidations (save / toggle / delete agent, connection reset) must refresh too;
+        // filtering them out left this page showing stale model lists while other panels updated.
+        const targetAgentId = typeof detail?.agentId === 'string' ? detail.agentId : ''
+        if (targetAgentId) {
+          delete rowModelsRef.current[targetAgentId]
+          setRowModels((prev) => {
+            if (!Object.prototype.hasOwnProperty.call(prev, targetAgentId)) return prev
+            const next = { ...prev }
+            delete next[targetAgentId]
+            return next
+          })
+          // Reasoning tiers are cached per agent as well; stale tiers could be submitted for a
+          // model that no longer exists.
+          setRowReasoning((prev) => {
+            if (!Object.prototype.hasOwnProperty.call(prev, targetAgentId)) return prev
+            const next = { ...prev }
+            delete next[targetAgentId]
+            return next
+          })
+          if (selectedId === targetAgentId) {
+            void loadCatalog(targetAgentId, true)
+          }
+        } else {
+          rowModelsRef.current = {}
+          setRowModels({})
+          setRowReasoning({})
+          if (selectedId) void loadCatalog(selectedId, true)
+        }
+      }), [selectedId, loadCatalog])
 
       const liveSessions = useHubLiveSessions()
       React.useEffect(() => {
@@ -4362,9 +4657,7 @@ window.__ModuleLoader__.load({
           if (typeof workspace?.openSession === 'function') {
             // Backend flushes the opening `user/message` before `/api/acp-hub.followup` returns,
             // so a single refresh + open navigates cleanly without timed focus-stealing retries.
-            try {
-              if (typeof sessions?.refreshList === 'function') await sessions.refreshList()
-            } catch {}
+            await refreshHostSessionsList(sessions)
             try {
               if (typeof sessions?.refreshProjections === 'function') {
                 await sessions.refreshProjections(res.childId)
@@ -4548,16 +4841,15 @@ window.__ModuleLoader__.load({
                   onClick: () => {
                     seedSessionInfoCache(sess.childId, sess)
                     const workspace = runtimeCtx?.get?.('uiWorkspace')
-                    if (!workspace?.openSession) return
-                    if (sess.parentSessionId && !sess.standalone) {
-                      workspace.openSession({
+                    const sessionsSvc = runtimeCtx?.get?.('sessions')
+                    const target = (sess.parentSessionId && !sess.standalone)
+                      ? {
                         parentSessionId: sess.parentSessionId,
                         childSessionId: sess.childId,
                         mode: 'one-shot',
-                      })
-                    } else {
-                      workspace.openSession(sess.childId)
-                    }
+                      }
+                      : sess.childId
+                    void openHostSession(workspace, sessionsSvc, target)
                   },
                 },
                 h('span', { className: 'acpHubAvatar', style: { width: '22px', height: '22px' } },
@@ -4637,8 +4929,8 @@ window.__ModuleLoader__.load({
                     ? 'acpHubBtn acpHubBtnXs acpHubBtnDanger'
                     : 'acpHubBtn acpHubBtnXs',
                   title: pendingDeleteId === sess.childId
-                    ? '再次点击确认永久删除（不可恢复）'
-                    : '永久删除该 ACP 会话（需二次确认）',
+                    ? '再次点击确认移入 7 天回收站（可随时恢复）'
+                    : '移入 7 天回收站（需二次确认，可恢复）',
                   onClick: async () => {
                     if (pendingDeleteId !== sess.childId) {
                       setPendingDeleteId(sess.childId)
@@ -4646,22 +4938,151 @@ window.__ModuleLoader__.load({
                     }
                     setPendingDeleteId('')
                     try {
-                      await request(API_DELETE_SESSION, {
+                      const delRes = await request(API_DELETE_SESSION, {
                         method: 'POST',
                         headers: { 'content-type': 'application/json' },
                         body: JSON.stringify({ childId: sess.childId }),
                       })
                       hubLiveStore.remove(sess.childId)
                       const sessionsSvc = runtimeCtx?.get?.('sessions')
-                      if (typeof sessionsSvc?.refreshList === 'function') {
-                        void sessionsSvc.refreshList().catch(() => {})
+                      void refreshHostSessionsList(sessionsSvc)
+                      if (delRes?.trashed) {
+                        setNote('已移入 7 天回收站，可在下方「回收站」中随时恢复。')
+                        void loadTrash()
                       }
                     } catch (delErr) {
                       setError(String(delErr?.message ?? delErr))
                     }
                     void loadAll()
                   },
-                }, pendingDeleteId === sess.childId ? '确认删除？' : '×')))))
+                }, pendingDeleteId === sess.childId ? '移入回收站？' : '×')))))
+              : null,
+            (trashCount > 0 || trashItems.length > 0 || trashOpen)
+              ? h('div', { className: 'acpTrashBox' },
+                h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 6px', fontSize: '11.5px', fontWeight: 600, color: 'var(--dsw-alias-label-secondary)' } },
+                  h('button', {
+                    type: 'button',
+                    className: 'acpInPendingCancel',
+                    style: { fontWeight: 600, color: 'var(--dsw-alias-label-secondary)' },
+                    onClick: () => {
+                      const next = !trashOpen
+                      setTrashOpen(next)
+                      // Reset the armed state: leaving it armed across a collapse would let a
+                      // single click permanently purge every trash entry (and their worktrees).
+                      setConfirmPurgeAll(false)
+                      if (next) void loadTrash()
+                    },
+                  }, `${trashOpen ? '▾' : '▸'} 回收站（${Math.max(trashCount, trashItems.length)} · 7 天保留）`),
+                  trashOpen
+                    ? h('div', { style: { display: 'inline-flex', gap: '6px' } },
+                      h('button', {
+                        type: 'button',
+                        className: 'acpInPendingCancel',
+                        onClick: () => void loadTrash(),
+                      }, '刷新'),
+                      trashItems.length > 0
+                        ? h('button', {
+                          type: 'button',
+                          className: 'acpInPendingCancel',
+                          style: confirmPurgeAll ? { color: '#dc2626', fontWeight: 600 } : undefined,
+                          disabled: trashBusyId === 'all',
+                          onClick: async () => {
+                            if (!confirmPurgeAll) {
+                              setConfirmPurgeAll(true)
+                              return
+                            }
+                            setConfirmPurgeAll(false)
+                            setTrashBusyId('all')
+                            try {
+                              const purgeRes = await request(API_TRASH_PURGE, {
+                                method: 'POST',
+                                headers: { 'content-type': 'application/json' },
+                                body: JSON.stringify({ trashId: 'all' }),
+                              })
+                              const failedCount = Array.isArray(purgeRes?.failed) ? purgeRes.failed.length : 0
+                              if (failedCount > 0) {
+                                setError(`部分回收站条目删除失败（${failedCount} 项），其余已清理。`)
+                              } else {
+                                setNote('已清空回收站并清理关联 Worktree。')
+                              }
+                              await loadTrash()
+                              await loadAll()
+                            } catch (purgeErr) {
+                              setError(String(purgeErr?.message ?? purgeErr))
+                            } finally {
+                              setTrashBusyId('')
+                            }
+                          },
+                        }, confirmPurgeAll ? '确认清空？' : '清空')
+                        : null)
+                    : null),
+                trashOpen
+                  ? (trashItems.length === 0
+                    ? h('div', { className: 'acpHubHint', style: { padding: '6px' } }, '回收站为空。')
+                    : trashItems.map(item => h('div', { key: item.trashId, className: 'acpTrashRow' },
+                      h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' } },
+                        h('span', { style: { fontWeight: 600, fontSize: '12px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0, flex: 1 } },
+                          item.title || item.label || item.childId),
+                        h('span', { className: 'acpCkMeta', style: { flex: 'none' } }, `剩 ${item.daysLeft} 天`)),
+                      h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' } },
+                        h('span', { className: 'acpCkMeta' },
+                          item.corrupt
+                            ? '元数据损坏（仅可彻底删除）'
+                            : `${item.label || item.agentId || 'ACP'} · R${item.turn || 0}${item.hasWorktree ? ' · Worktree' : ''}`),
+                        h('div', { style: { display: 'inline-flex', gap: '4px' } },
+                          item.corrupt
+                            ? null
+                            : h('button', {
+                              type: 'button',
+                              className: 'acpHubBtn acpHubBtnXs',
+                              disabled: trashBusyId === item.trashId,
+                              onClick: async () => {
+                                setTrashBusyId(item.trashId)
+                                setError('')
+                                try {
+                                  const r = await request(API_TRASH_RESTORE, {
+                                    method: 'POST',
+                                    headers: { 'content-type': 'application/json' },
+                                    body: JSON.stringify({ trashId: item.trashId }),
+                                  })
+                                  const sessionsSvc = runtimeCtx?.get?.('sessions')
+                                  await refreshHostSessionsList(sessionsSvc)
+                                  setNote(`已恢复 ACP 会话：${item.title || r.childId}`)
+                                  await loadTrash()
+                                  await loadAll()
+                                } catch (restErr) {
+                                  setError(String(restErr?.message ?? restErr))
+                                } finally {
+                                  setTrashBusyId('')
+                                }
+                              },
+                            }, '恢复'),
+                          h('button', {
+                            type: 'button',
+                            className: 'acpHubBtn acpHubBtnXs acpHubBtnDanger',
+                            disabled: trashBusyId === item.trashId,
+                            onClick: async () => {
+                              setTrashBusyId(item.trashId)
+                              setError('')
+                              try {
+                                const purgeRes = await request(API_TRASH_PURGE, {
+                                  method: 'POST',
+                                  headers: { 'content-type': 'application/json' },
+                                  body: JSON.stringify({ trashId: item.trashId }),
+                                })
+                                if (Array.isArray(purgeRes?.failed) && purgeRes.failed.length > 0) {
+                                  setError(`彻底删除失败：${purgeRes.failed[0]?.error || '未知错误'}`)
+                                }
+                                await loadTrash()
+                                await loadAll()
+                              } catch (purgeErr) {
+                                setError(String(purgeErr?.message ?? purgeErr))
+                              } finally {
+                                setTrashBusyId('')
+                              }
+                            },
+                          }, '彻底删除'))))))
+                  : null)
               : null),
           recentSessions.length > 0
             ? h('details', { className: 'acpRailFallback' },
@@ -5266,45 +5687,77 @@ window.__ModuleLoader__.load({
       const [hibernating, setHibernating] = React.useState(false)
       const [err, setErr] = React.useState('')
       const [popPos, setPopPos] = React.useState({ top: 48, right: 16 })
+      const [returnOpen, setReturnOpen] = React.useState(false)
+      // Separate position state: sharing one made both popovers jump to the same coordinates.
+      const [returnPopPos, setReturnPopPos] = React.useState({ top: 48, right: 16 })
+      const [returnTargetMode, setReturnTargetMode] = React.useState('new')
+      const [returnPrompt, setReturnPrompt] = React.useState('')
+      const [returning, setReturning] = React.useState(false)
+      const [returnErr, setReturnErr] = React.useState('')
+      // Holds draft-fallback handoff text when no DSH session could be created so it is never discarded.
+      const [returnDraftText, setReturnDraftText] = React.useState('')
       const btnRef = React.useRef(null)
       const popRef = React.useRef(null)
+      const returnBtnRef = React.useRef(null)
+      const returnPopRef = React.useRef(null)
 
       React.useEffect(() => {
         setOpen(false)
         setHandoffPrompt('')
         setTargetModel('')
         setErr('')
+        setReturnOpen(false)
+        setReturnTargetMode('new')
+        setReturnPrompt('')
+        setReturnErr('')
+        setReturnDraftText('')
       }, [sid])
 
       React.useEffect(() => {
         if (!open || isAcp) return undefined
         let alive = true
-        void fetchUnifiedCatalogCached(false).then((list) => {
-          if (!alive) return
-          setEngines(list)
-          setTargetAgent((prev) => {
-            if (prev) return prev
-            const preferred = list.find(e => e.agentId === 'antigravity' && e.ready) || list.find(e => e.ready) || list[0]
-            return preferred ? preferred.agentId : ''
+        const load = (force) => {
+          void fetchUnifiedCatalogCached(force).then((list) => {
+            if (!alive) return
+            setEngines(list)
+            setTargetAgent((prev) => {
+              if (prev) return prev
+              const preferred = list.find(e => e.agentId === 'antigravity' && e.ready) || list.find(e => e.ready) || list[0]
+              return preferred ? preferred.agentId : ''
+            })
           })
+        }
+        load(false)
+        const unsubscribe = subscribeCatalogInvalidation(() => {
+          if (alive) load(true)
         })
-        return () => { alive = false }
+        return () => {
+          alive = false
+          unsubscribe()
+        }
       }, [open, isAcp])
 
       React.useEffect(() => {
-        if (!open || typeof window === 'undefined') return undefined
+        if ((!open && !returnOpen) || typeof window === 'undefined') return undefined
         const onDown = (e) => {
           if (popRef.current?.contains(e.target) || btnRef.current?.contains(e.target)) return
+          if (returnPopRef.current?.contains(e.target) || returnBtnRef.current?.contains(e.target)) return
           setOpen(false)
+          setReturnOpen(false)
         }
-        const onKey = (e) => { if (e.key === 'Escape') setOpen(false) }
+        const onKey = (e) => {
+          if (e.key === 'Escape') {
+            setOpen(false)
+            setReturnOpen(false)
+          }
+        }
         window.addEventListener('mousedown', onDown)
         window.addEventListener('keydown', onKey)
         return () => {
           window.removeEventListener('mousedown', onDown)
           window.removeEventListener('keydown', onKey)
         }
-      }, [open])
+      }, [open, returnOpen])
 
       if (!sid) return null
 
@@ -5315,8 +5768,129 @@ window.__ModuleLoader__.load({
         } catch {}
       }
 
-      // On ACP sessions: show quick right-console toggle + 1-click hibernate
+      // On ACP sessions: show quick right-console toggle + reverse handoff ("交回 DSH") + 1-click hibernate
       if (isAcp) {
+        const originId = live?.handoffFromSessionId || live?.parentSessionId || ''
+        const toggleReturnOpen = () => {
+          if (!returnOpen && returnBtnRef.current && typeof returnBtnRef.current.getBoundingClientRect === 'function') {
+            const rect = returnBtnRef.current.getBoundingClientRect()
+            const right = Math.max(12, Math.round((window.innerWidth || 1200) - rect.right))
+            setReturnPopPos({ top: Math.round(rect.bottom + 6), right })
+          }
+          setReturnErr('')
+          setReturnDraftText('')
+          // Mutually exclusive with the handoff popover: both are role="dialog" and previously
+          // shared one position state, so they could render on top of each other.
+          setOpen(false)
+          setReturnOpen(v => !v)
+        }
+
+        const handleReturnToDsh = async () => {
+          if (returning) return
+          setReturning(true)
+          setReturnErr('')
+          setReturnDraftText('')
+          try {
+            const res = await request(API_HANDOFF_TO_DSH, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                childId: sid,
+                targetSessionId: returnTargetMode === 'origin' && originId ? originId : '',
+                prompt: returnPrompt.trim(),
+              }),
+            })
+            const workspace = runtimeCtx?.get?.('uiWorkspace')
+            const sessions = runtimeCtx?.get?.('sessions')
+            await refreshHostSessionsList(sessions)
+            if (res?.targetSessionId) {
+              setReturnOpen(false)
+              setReturnPrompt('')
+              try {
+                if (typeof sessions?.refreshProjections === 'function') {
+                  await sessions.refreshProjections(res.targetSessionId)
+                }
+              } catch {}
+              try {
+                if (typeof workspace?.openSession === 'function') {
+                  workspace.openSession(res.targetSessionId)
+                }
+              } catch {}
+            } else if (res?.handoffText) {
+              // Draft fallback: keep the popover open so the digest is never silently lost.
+              const textVal = String(res.handoffText)
+              let copied = false
+              try { await navigator?.clipboard?.writeText(textVal); copied = true } catch {}
+              setReturnDraftText(textVal)
+              setReturnErr(copied
+                ? '未能自动创建 DSH 主会话，交接内容已复制到剪贴板（下方亦可手动复制）。'
+                : '未能自动创建 DSH 主会话，请手动复制下方交接内容粘贴到目标会话。')
+            } else {
+              setReturnErr('未能自动创建 DSH 主会话，且未生成交接内容。')
+            }
+          } catch (retErr) {
+            setReturnErr(String(retErr?.message ?? retErr))
+          } finally {
+            setReturning(false)
+          }
+        }
+
+        const returnPopEl = returnOpen
+          ? h('div', {
+            ref: returnPopRef,
+            className: 'acpHdrPop',
+            role: 'dialog',
+            'aria-label': '将 ACP 会话成果交回 DSH 主会话',
+            style: { top: `${returnPopPos.top}px`, right: `${returnPopPos.right}px` },
+          },
+          h('div', { className: 'acpHdrPopHead' },
+            h('span', null, '交回 DSH 主会话'),
+            h('button', { type: 'button', className: 'acpInPendingCancel', onClick: () => setReturnOpen(false) }, '关闭')),
+          h('div', { className: 'acpHubHint', style: { marginBottom: '8px' } },
+            '自动打包当前 ACP 会话的 6 槽 ContextBridge 摘要、最新文件 Diff 与 Worktree 路径，交回 DSH 原生主会话继续推进。'),
+          returnErr ? h('div', { className: 'acpHubAlertErr', style: { marginBottom: '8px' } }, returnErr) : null,
+          returnDraftText
+            ? h('textarea', {
+              className: 'acpHubTextarea',
+              readOnly: true,
+              value: returnDraftText,
+              rows: 6,
+              style: { width: '100%', marginBottom: '8px', fontFamily: 'monospace', fontSize: '11px' },
+              onFocus: (e) => { try { e.target.select() } catch {} },
+            })
+            : null,
+          originId
+            ? h('div', { className: 'acpHdrPopField' },
+              h('label', { className: 'acpHubLabel' }, '接收目标'),
+              h('select', {
+                className: 'acpDraftSelect',
+                value: returnTargetMode,
+                onChange: e => setReturnTargetMode(e.target.value),
+              },
+              h('option', { value: 'new' }, '新建 DSH 主会话（推荐）'),
+              h('option', { value: 'origin' }, `回到源 DSH 主会话（${originId.slice(0, 18)}）`)))
+            : null,
+          h('div', { className: 'acpHdrPopField' },
+            h('label', { className: 'acpHubLabel' }, '交接说明（可选）'),
+            h('textarea', {
+              className: 'acpHubTextarea',
+              style: { minHeight: '58px' },
+              rows: 2,
+              value: returnPrompt,
+              placeholder: '留空则自动承接当前 ACP 成果与进度；或输入下一步指示…',
+              disabled: returning,
+              onChange: e => setReturnPrompt(e.target.value),
+            })),
+          h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: '8px' } },
+            h('button', { type: 'button', className: 'acpHubBtn acpHubBtnSm', disabled: returning, onClick: () => setReturnOpen(false) }, '取消'),
+            h('button', {
+              type: 'button',
+              className: 'acpHubBtn acpHubBtnPrimary acpHubBtnSm',
+              disabled: returning,
+              onClick: () => void handleReturnToDsh(),
+            }, returning ? '交接中…' : '携带上下文交回 DSH')))
+          : null
+
         return h('span', { className: 'acpHdrWrap', style: { gap: '6px' } },
           h('button', {
             type: 'button',
@@ -5324,6 +5898,13 @@ window.__ModuleLoader__.load({
             title: '在右侧栏打开 ACP 控制台（实时状态、快照与 Diff 回滚）',
             onClick: openRightConsole,
           }, 'ACP 面板'),
+          h('button', {
+            ref: returnBtnRef,
+            type: 'button',
+            className: 'acpHdrBtn',
+            title: '将当前 ACP 会话的上下文与 Diff 成果交回 DSH 原生主会话继续工作',
+            onClick: toggleReturnOpen,
+          }, '交回 DSH'),
           live?.warm && !live?.running
             ? h('button', {
               type: 'button',
@@ -5343,7 +5924,10 @@ window.__ModuleLoader__.load({
                 }
               },
             }, hibernating ? '休眠中…' : '休眠 ACP')
-            : null)
+            : null,
+          returnPopEl && ReactDOM?.createPortal && typeof document !== 'undefined' && document.body
+            ? ReactDOM.createPortal(returnPopEl, document.body)
+            : returnPopEl)
       }
 
       // On regular DSH main sessions: 1-click "移交 ACP" + live child-task badge
@@ -5360,6 +5944,8 @@ window.__ModuleLoader__.load({
           setPopPos({ top: Math.round(rect.bottom + 6), right })
         }
         setErr('')
+        // Never show both popovers at once.
+        setReturnOpen(false)
         setOpen(v => !v)
       }
 
@@ -5386,7 +5972,7 @@ window.__ModuleLoader__.load({
           setHandoffPrompt('')
           const workspace = runtimeCtx?.get?.('uiWorkspace')
           const sessions = runtimeCtx?.get?.('sessions')
-          try { if (typeof sessions?.refreshList === 'function') await sessions.refreshList() } catch {}
+          await refreshHostSessionsList(sessions)
           try { if (typeof sessions?.refreshProjections === 'function') await sessions.refreshProjections(res.childId) } catch {}
           try { if (typeof workspace?.openSession === 'function') workspace.openSession(res.childId) } catch {}
         } catch (handoffErr) {
@@ -5612,25 +6198,28 @@ window.__ModuleLoader__.load({
       const [restoring, setRestoring] = React.useState(false)
       const [pendingRestore, setPendingRestore] = React.useState(null)
       const [busyId, setBusyId] = React.useState('')
+      const [inspectTargetId, setInspectTargetId] = React.useState('')
       const [err, setErr] = React.useState('')
       const [note, setNote] = React.useState('')
+      // Holds a reverse-handoff digest when no DSH session could be created and the clipboard
+      // is unavailable, so the content is never silently discarded.
+      const [draftHandoffText, setDraftHandoffText] = React.useState('')
 
       React.useEffect(() => {
         setPendingRestore(null)
+        setInspectTargetId('')
         setErr('')
         setNote('')
+        setDraftHandoffText('')
       }, [sid])
 
       const openSession = (targetId, parentId = '', standalone = true) => {
-        try {
-          const workspace = runtimeCtx?.get?.('uiWorkspace')
-          if (!workspace?.openSession) return
-          if (parentId && !standalone) {
-            workspace.openSession({ parentSessionId: parentId, childSessionId: targetId, mode: 'one-shot' })
-          } else {
-            workspace.openSession(targetId)
-          }
-        } catch {}
+        const workspace = runtimeCtx?.get?.('uiWorkspace')
+        const sessionsSvc = runtimeCtx?.get?.('sessions')
+        const target = (parentId && !standalone)
+          ? { parentSessionId: parentId, childSessionId: targetId, mode: 'one-shot' }
+          : targetId
+        void openHostSession(workspace, sessionsSvc, target)
       }
 
       const handleRestore = async (childId, treeSha, mode = '', meta = null) => {
@@ -5703,6 +6292,24 @@ window.__ModuleLoader__.load({
         return h('div', { className: 'acpRightPane' },
           err ? h('div', { className: 'acpHubAlertErr', style: { marginBottom: 0 } }, err) : null,
           note ? h('div', { className: 'acpHubNoteOk' }, note) : null,
+          draftHandoffText
+            ? h('div', { style: { marginBottom: '8px' } },
+              h('div', { className: 'acpHubHint', style: { marginBottom: '4px' } },
+                '交接内容（未能自动创建会话，请全选复制后粘贴到目标会话）：'),
+              h('textarea', {
+                className: 'acpHubTextarea',
+                readOnly: true,
+                value: draftHandoffText,
+                rows: 8,
+                style: { width: '100%', fontFamily: 'monospace', fontSize: '11px' },
+                onFocus: (e) => { try { e.target.select() } catch {} },
+              }),
+              h('button', {
+                type: 'button',
+                className: 'acpInPendingCancel',
+                onClick: () => setDraftHandoffText(''),
+              }, '关闭'))
+            : null,
           h('div', { className: 'acpRightCard' },
             h('div', { className: 'acpRightHead' },
               h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
@@ -5716,7 +6323,56 @@ window.__ModuleLoader__.load({
               `模型：${live?.model ? formatModelDisplay(live.model) : '默认'}${live?.reasoning ? ` · 思考：${live.reasoning}` : ''}`),
             h('div', { className: 'acpHubHint' },
               `轮次：R${live?.round ?? 0} · 代次：G${live?.generation ?? 1} · ${live?.warm ? '热连接在线' : (live?.hibernated ? '已休眠' : '冷态')}`),
+            live?.worktree?.path
+              ? h('div', { className: 'acpHubHint', style: { wordBreak: 'break-all' } },
+                h('span', { className: 'acpWorktreePill', style: { marginRight: '6px' } }, 'Worktree'),
+                `${live.worktree.path}（基线 ${(live.worktree.baseSha || '').slice(0, 8)}）`)
+              : null,
             h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '8px' } },
+              h('button', {
+                type: 'button',
+                className: 'acpHubBtn acpHubBtnSm',
+                onClick: () => setInspectTargetId(cur => (cur === sid ? '' : sid)),
+              }, inspectTargetId === sid ? '收起检视' : '结构化检视'),
+              h('button', {
+                type: 'button',
+                className: 'acpHubBtn acpHubBtnSm',
+                disabled: busyId === `return:${sid}`,
+                onClick: async () => {
+                  setBusyId(`return:${sid}`)
+                  setErr('')
+                  setNote('')
+                  try {
+                    const res = await request(API_HANDOFF_TO_DSH, {
+                      method: 'POST',
+                      headers: { 'content-type': 'application/json' },
+                      body: JSON.stringify({ childId: sid }),
+                    })
+                    const sessionsSvc = runtimeCtx?.get?.('sessions')
+                    await refreshHostSessionsList(sessionsSvc)
+                    if (res?.targetSessionId) {
+                      setNote(`已交回新 DSH 主会话：${res.title || res.targetSessionId}`)
+                      openSession(res.targetSessionId)
+                    } else if (res?.handoffText) {
+                      // Draft fallback: no session could be created, so the digest exists ONLY
+                      // in this response. Dropping it silently loses the whole handoff.
+                      const text = String(res.handoffText)
+                      let copied = false
+                      try { await navigator?.clipboard?.writeText(text); copied = true } catch {}
+                      setNote(copied
+                        ? '未能创建 DSH 主会话，交接内容已复制到剪贴板，请手动粘贴到目标会话。'
+                        : '未能创建 DSH 主会话，交接内容已生成，请手动复制。')
+                      if (!copied) setDraftHandoffText(text)
+                    } else {
+                      setNote('未能创建 DSH 主会话，且未生成交接内容。')
+                    }
+                  } catch (retErr) {
+                    setErr(String(retErr?.message ?? retErr))
+                  } finally {
+                    setBusyId('')
+                  }
+                },
+              }, busyId === `return:${sid}` ? '交接中…' : '交回 DSH'),
               live?.running
                 ? h('button', {
                   type: 'button',
@@ -5739,7 +6395,14 @@ window.__ModuleLoader__.load({
                   className: 'acpHubBtn acpHubBtnSm',
                   onClick: () => openSession(originId),
                 }, '回到源 DSH 会话')
-                : null)),
+                : null),
+            inspectTargetId === sid
+              ? h(AcpInspectDrawer, {
+                childId: sid,
+                open: true,
+                onClose: () => setInspectTargetId(''),
+              })
+              : null),
           (!live?.agentId || live.agentId === 'antigravity')
             ? h(AntigravityQuotaCard)
             : null,
@@ -5841,12 +6504,20 @@ window.__ModuleLoader__.load({
           h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' } },
             h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px', minWidth: 0, flex: 1, fontWeight: 600 } },
               h('span', { className: 'acpSideIcon' }, h('img', { src: `/api/acp-hub.icon?id=${encodeURIComponent(sess.agentId || 'antigravity')}`, alt: '' })),
-              h('span', { style: { whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, sess.title || sess.label)),
+              h('span', { style: { whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, sess.title || sess.label),
+              sess.worktree?.path
+                ? h('span', { className: 'acpWorktreePill', title: sess.worktree.path }, 'WT')
+                : null),
             h('span', { className: `acpStBadge ${meta.cls}` }, h('span', { className: 'acpStDot' }), meta.label)),
           h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', flexWrap: 'wrap' } },
             h('span', { className: 'acpCkMeta' },
               `${sess.model ? formatModelDisplay(sess.model) : '默认'} · R${sess.round || sess.turn || 0}${sess.warm ? ' · 热连接' : ''}`),
             h('div', { style: { display: 'inline-flex', gap: '4px' } },
+              h('button', {
+                type: 'button',
+                className: 'acpHubBtn acpHubBtnXs',
+                onClick: () => setInspectTargetId(cur => (cur === sess.childId ? '' : sess.childId)),
+              }, inspectTargetId === sess.childId ? '收起' : '检视'),
               h('button', {
                 type: 'button',
                 className: 'acpHubBtn acpHubBtnXs',
@@ -5891,6 +6562,14 @@ window.__ModuleLoader__.load({
                     requestId: sess.pendingPermission.requestId || '',
                   }, '已拒绝'),
                 }, '拒绝')))
+            : null,
+          inspectTargetId === sess.childId
+            ? h(AcpInspectDrawer, {
+              childId: sess.childId,
+              open: true,
+              compact: true,
+              onClose: () => setInspectTargetId(''),
+            })
             : null)
       }
 
@@ -6208,6 +6887,9 @@ window.__ModuleLoader__.load({
         HubSelect,
         ModelSelect,
         AcpSubagentComposer,
+        AcpAgentCall,
+        AcpInspectDrawer,
+        refreshHostSessionsList,
         NativeSubagentReadOnlyWithDock,
         SubagentStatsDock,
         NativeInspectorTab,

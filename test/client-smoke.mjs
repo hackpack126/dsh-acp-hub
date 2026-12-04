@@ -113,6 +113,9 @@ const plugin = loaded.factory((id) => {
 
 const T = plugin.__testing
 assert.ok(T.AcpSubagentComposer, 'AcpSubagentComposer exported')
+assert.ok(T.AcpAgentCall, 'AcpAgentCall exported')
+assert.ok(T.AcpInspectDrawer, 'AcpInspectDrawer exported')
+assert.equal(typeof T.refreshHostSessionsList, 'function', 'refreshHostSessionsList exported')
 assert.ok(T.SidebarSessionLeading, 'SidebarSessionLeading exported')
 assert.ok(T.SidebarSessionTrailing, 'SidebarSessionTrailing exported')
 assert.ok(T.ConversationHeaderUtility, 'ConversationHeaderUtility exported')
@@ -210,6 +213,12 @@ const sampleSession = {
     1: { turn: 1, changed: true, stat: '2 files changed', files: [{ status: 'M', path: 'index.js' }, { status: 'A', path: 'lib/sse-hub.js' }] },
   },
   lastCheckpointDiff: { turn: 1, changed: true, stat: '2 files changed', files: [{ status: 'M', path: 'index.js' }] },
+  worktree: {
+    path: 'C:/tmp/acp-worktrees/test-1',
+    worktreeRoot: 'C:/tmp/acp-worktrees/test-1',
+    repoRoot: 'C:/tmp/repo',
+    baseSha: 'a'.repeat(40),
+  },
 }
 T.hubLiveStore.upsert(sampleSession)
 
@@ -238,7 +247,50 @@ assert.equal(T.SidebarSessionTrailing({ sessionId: 'session-acp-test-1' })?.prop
 assert.equal(T.SidebarSessionTrailing({ sessionId: 'session-main-1' }), null)
 
 assert.equal(T.ConversationHeaderUtility({ sessionId: 'session-main-1' })?.props?.className, 'acpHdrWrap')
-assert.equal(T.ConversationHeaderUtility({ sessionId: 'session-acp-test-1' })?.props?.className, 'acpHdrWrap')
+hookCounter = 0
+const hdrMain = T.ConversationHeaderUtility({ sessionId: 'session-main-1' })
+const hdrMainHooks = hookCounter
+hookCounter = 0
+const hdrAcp = T.ConversationHeaderUtility({ sessionId: 'session-acp-test-1' })
+const hdrAcpHooks = hookCounter
+hookCounter = 0
+const hdrEmpty = T.ConversationHeaderUtility({ sessionId: '' })
+const hdrEmptyHooks = hookCounter
+assert.equal(hdrMain?.props?.className, 'acpHdrWrap')
+assert.equal(hdrAcp?.props?.className, 'acpHdrWrap')
+assert.equal(hdrEmpty, null)
+assert.equal(hdrMainHooks, hdrAcpHooks, `ConversationHeaderUtility hook parity mismatch: main=${hdrMainHooks} vs acp=${hdrAcpHooks}`)
+assert.equal(hdrMainHooks, hdrEmptyHooks, `ConversationHeaderUtility hook parity mismatch: main=${hdrMainHooks} vs empty=${hdrEmptyHooks}`)
+
+// 4b. Verify AcpAgentCall delegation card + AcpInspectDrawer + refreshHostSessionsList
+const cardEl = T.AcpAgentCall({
+  toolName: 'delegate_acp',
+  phase: 'result',
+  block: {
+    args: { agent: 'antigravity', isolation: 'worktree' },
+    meta: { agent: 'antigravity', label: 'Google Antigravity', childId: 'session-acp-test-1', parentSessionId: 'session-main-1', round: 1 },
+  },
+})
+assert.ok(cardEl && cardEl.type === 'div', 'AcpAgentCall must render root wrapper')
+
+hookCounter = 0
+const drawerOpenEl = T.AcpInspectDrawer({ childId: 'session-acp-test-1', open: true })
+const drawerOpenHooks = hookCounter
+hookCounter = 0
+const drawerClosedEl = T.AcpInspectDrawer({ childId: 'session-acp-test-1', open: false })
+const drawerClosedHooks = hookCounter
+assert.equal(drawerOpenEl?.props?.className, 'acpInspectDrawer')
+assert.equal(drawerClosedEl, null)
+assert.equal(drawerOpenHooks, drawerClosedHooks, `AcpInspectDrawer hook parity mismatch: open=${drawerOpenHooks} vs closed=${drawerClosedHooks}`)
+
+let refreshCalled = 0
+let refreshListCalled = 0
+await T.refreshHostSessionsList({
+  async refresh() { refreshCalled += 1 },
+  async refreshList() { refreshListCalled += 1 },
+})
+assert.equal(refreshCalled, 1, 'refreshHostSessionsList must prefer sessions.refresh()')
+assert.equal(refreshListCalled, 0, 'refreshHostSessionsList must not fall back when refresh() exists')
 
 assert.equal(T.AcpRightConsoleTitle()?.props?.className, 'acpRightTitleChip')
 assert.equal(T.AcpRightConsoleTab({ sessionId: 'session-acp-test-1' })?.props?.className, 'acpRightPane')
