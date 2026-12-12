@@ -12,7 +12,7 @@
  *      tool / command / HTTP route registers.
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -209,8 +209,69 @@ for (const requiredRoute of [
   '/api/acp-hub.trash',
   '/api/acp-hub.trash-restore',
   '/api/acp-hub.trash-purge',
+  '/api/acp-hub.unlink-worktree',
 ]) {
   assert.ok(seenRoutePaths.has(requiredRoute), `expected HTTP route "${requiredRoute}" to be registered`)
+}
+
+// Live contract check for POST /api/acp-hub.unlink-worktree (existsSync guard, prefix boundary, vanished ownerRepo -> cwd:null, preserve updatedAt)
+{
+  const unlinkRoute = firstApplyRoutes.find(r => r.path === '/api/acp-hub.unlink-worktree')
+  const wtLive = join(tmpDshHome, 'acp-worktrees', 'wt-abc')
+  const wtSibling = join(tmpDshHome, 'acp-worktrees', 'wt-abcd')
+  const ownerAlive = join(tmpDshHome, 'owner-alive')
+  const ownerGone = join(tmpDshHome, 'owner-gone')
+  mkdirSync(wtLive, { recursive: true })
+  mkdirSync(wtSibling, { recursive: true })
+  mkdirSync(ownerAlive, { recursive: true })
+  const oldTs = 1700001234567
+  writeFileSync(join(tmpDshHome, 'acp-hub-sessions.json'), JSON.stringify({
+    sessions: {
+      'session-acp-wt-a': {
+        cwd: join(wtLive, 'sub'),
+        worktree: { path: wtLive, worktreeRoot: wtLive, ownerRepo: ownerAlive },
+        updatedAt: oldTs,
+      },
+      'session-acp-wt-b': {
+        cwd: wtLive,
+        worktree: { path: wtLive, worktreeRoot: wtLive, ownerRepo: ownerGone },
+        updatedAt: oldTs,
+      },
+      'session-acp-wt-sib': {
+        cwd: wtSibling,
+        worktree: { path: wtSibling, worktreeRoot: wtSibling, ownerRepo: ownerAlive },
+        updatedAt: oldTs,
+      },
+    },
+  }), 'utf8')
+
+  // Must refuse while worktree directory still exists on disk
+  const refuseResp = await unlinkRoute.fetch(new Request('http://local/api/acp-hub.unlink-worktree', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ worktreePath: wtLive }),
+  }))
+  const refuseJson = await refuseResp.json()
+  assert.equal(refuseJson.ok, false, 'unlink-worktree must refuse while target dir exists')
+
+  // Remove target dir, then unlink must succeed cleanly
+  rmSync(wtLive, { recursive: true, force: true })
+  const okResp = await unlinkRoute.fetch(new Request('http://local/api/acp-hub.unlink-worktree', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ worktreePath: wtLive }),
+  }))
+  const okJson = await okResp.json()
+  assert.equal(okJson.ok, true)
+  assert.equal(okJson.updated, 2)
+  const afterLedger = JSON.parse(readFileSync(join(tmpDshHome, 'acp-hub-sessions.json'), 'utf8'))
+  assert.equal(afterLedger.sessions['session-acp-wt-a'].worktree, null)
+  assert.equal(afterLedger.sessions['session-acp-wt-a'].cwd, ownerAlive)
+  assert.equal(afterLedger.sessions['session-acp-wt-a'].updatedAt, oldTs, 'unlink must preserve updatedAt')
+  assert.equal(afterLedger.sessions['session-acp-wt-b'].worktree, null)
+  assert.equal(afterLedger.sessions['session-acp-wt-b'].cwd, null, 'vanished ownerRepo must clear dead worktree cwd to null')
+  assert.equal(afterLedger.sessions['session-acp-wt-sib'].cwd, wtSibling, 'prefix-similar sibling wt-abcd must remain untouched')
+  assert.ok(afterLedger.sessions['session-acp-wt-sib'].worktree, 'prefix-similar sibling worktree must remain untouched')
 }
 
 /* ------------------------------------------------------------------ */

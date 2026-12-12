@@ -47,6 +47,8 @@ window.__ModuleLoader__.load({
     const API_TRASH_RESTORE = '/api/acp-hub.trash-restore'
     const API_TRASH_PURGE = '/api/acp-hub.trash-purge'
     const API_DELETE_SESSION = '/api/acp-hub.delete-session'
+    const API_FILE_DIFF = '/api/acp-hub.file-diff'
+    const API_FORK = '/api/acp-hub.fork'
 
     async function refreshHostSessionsList(sessionsSvc) {
       if (!sessionsSvc) return
@@ -80,6 +82,7 @@ window.__ModuleLoader__.load({
     const SESSION_STATUS_META = {
       working: { label: '运行中', cls: 'acpStWorking' },
       blocked: { label: '待审批', cls: 'acpStBlocked' },
+      retrying: { label: '等待重试', cls: 'acpStBlocked' },
       done: { label: '已完成', cls: 'acpStDone' },
       error: { label: '已出错', cls: 'acpStError' },
       idle: { label: '空闲', cls: 'acpStIdle' },
@@ -456,6 +459,24 @@ window.__ModuleLoader__.load({
       '.acpInspectPre{margin:0;padding:8px 9px;max-height:240px;overflow:auto;border:1px solid var(--dsw-alias-border-l1);border-radius:7px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;line-height:16px;white-space:pre-wrap;word-break:break-word}',
       '.acpTrashBox{margin-top:10px;padding-top:10px;border-top:1px solid var(--dsw-alias-border-l2)}',
       '.acpTrashRow{display:flex;flex-direction:column;gap:4px;padding:7px 8px;border-radius:8px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-base);margin-top:5px}',
+      '.acpHdrBtnWarn{border-color:rgba(217,119,6,.55)!important;background:rgba(245,158,11,.14)!important;color:#d97706!important;font-weight:600}',
+      '.acpDiffChip{display:inline-flex;align-items:center;border:1px solid var(--dsw-alias-border-l2);border-radius:6px;overflow:hidden;background:var(--dsw-alias-bg-base)}',
+      '.acpDiffChipBtn{border:0;border-left:1px solid var(--dsw-alias-border-l1);background:transparent;color:var(--dsw-alias-label-secondary);padding:1px 6px;font-size:10.5px;cursor:pointer;font-weight:600}',
+      '.acpDiffChipBtn:hover,.acpDiffChipBtnActive{background:rgba(65,118,230,.12);color:var(--dsw-alias-state-business-primary, #4176e6)}',
+      '.acpDiffPanel{margin-top:8px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-base);overflow:hidden}',
+      '.acpDiffHead{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 9px;border-bottom:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1);font-size:11px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}',
+      '.acpDiffBody{max-height:280px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;line-height:17px}',
+      '.acpDiffRow{display:flex;align-items:stretch;cursor:pointer;user-select:none}',
+      '.acpDiffRow:hover{background:var(--dsw-alias-interactive-bg-hover)}',
+      '.acpDiffRowAdd{background:rgba(16,185,129,.1)}',
+      '.acpDiffRowDel{background:rgba(239,68,68,.1)}',
+      '.acpDiffRowHunk{background:rgba(99,102,241,.08);color:var(--dsw-alias-label-secondary);cursor:default}',
+      '.acpDiffRowSel{background:rgba(245,158,11,.22)!important;outline:1px solid rgba(217,119,6,.45)}',
+      '.acpDiffLn{flex:0 0 42px;text-align:right;padding:0 6px;color:var(--dsw-alias-label-tertiary, #8a8f98);border-right:1px solid var(--dsw-alias-border-l1);font-variant-numeric:tabular-nums}',
+      '.acpDiffSig{flex:0 0 16px;text-align:center;font-weight:700}',
+      '.acpDiffTxt{flex:1;min-width:0;padding:0 8px 0 2px;white-space:pre-wrap;word-break:break-all}',
+      '.acpDiffActionBar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 9px;border-top:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1)}',
+      '.acpDiffNoteInput{flex:1;min-width:140px;height:25px;padding:0 8px;border:1px solid var(--dsw-alias-border-l2);border-radius:6px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font-size:11.5px;outline:none}',
       '@media (max-width:980px){.acpInspectorSplit{grid-template-columns:minmax(0,1fr)}.acpInspColBody{max-height:none}}',
       '@media (max-width:880px){.acpHubPage{flex-direction:column}.acpHubRail{flex:0 0 auto;width:100%;max-height:38%;border-right:none;border-bottom:1px solid var(--dsw-alias-border-l2)}.acpHubGrid,.acpHubRadioGroup{grid-template-columns:minmax(0,1fr)}}',
     ].join('')
@@ -488,6 +509,39 @@ window.__ModuleLoader__.load({
     const MAX_SESSION_INFO_CACHE = 200
     const draftTextBySession = new Map()
     const queuedPromptBySession = new Map()
+    const composerInsertListeners = new Map()
+    const contextPressureBySession = new Map()
+
+    function insertIntoAcpComposer(sessionId, snippet) {
+      const cid = String(sessionId || '').trim()
+      const textToAdd = String(snippet || '').trim()
+      if (!cid || !textToAdd) return { insertedLive: false, savedDraft: false }
+      const prev = draftTextBySession.get(cid) || ''
+      const next = prev ? `${prev.replace(/\s+$/, '')}\n${textToAdd} ` : `${textToAdd} `
+      draftTextBySession.set(cid, next)
+      const listeners = composerInsertListeners.get(cid)
+      let delivered = 0
+      if (listeners && listeners.size > 0) {
+        for (const fn of listeners) {
+          try { fn(next); delivered += 1 } catch {}
+        }
+      }
+      return { insertedLive: delivered > 0, savedDraft: true }
+    }
+
+    function recordSessionContextStats(sessionId, contextObj) {
+      const cid = String(sessionId || '').trim()
+      if (!cid || !contextObj) return
+      const tokens = Number(contextObj.usedTokens ?? contextObj.tokens ?? 0)
+      const percent = Number(contextObj.percent ?? 0)
+      if (contextPressureBySession.has(cid)) contextPressureBySession.delete(cid)
+      contextPressureBySession.set(cid, { tokens, percent, updatedAt: Date.now() })
+      while (contextPressureBySession.size > MAX_SESSION_INFO_CACHE) {
+        const oldest = contextPressureBySession.keys().next().value
+        if (oldest === undefined) break
+        contextPressureBySession.delete(oldest)
+      }
+    }
 
     function seedSessionInfoCache(childId, partial, { authoritative = false } = {}) {
       const id = String(childId || '').trim()
@@ -631,6 +685,7 @@ window.__ModuleLoader__.load({
           sessionInfoCache.delete(payload.childId)
           draftTextBySession.delete(payload.childId)
           queuedPromptBySession.delete(payload.childId)
+          contextPressureBySession.delete(payload.childId)
           notify()
           if (payload.trashed) notifyTrashInvalidation(payload)
         } else if (eventName === 'catalog-invalidated') {
@@ -2381,6 +2436,31 @@ window.__ModuleLoader__.load({
       const [err, setErr] = React.useState('')
       const textareaRef = React.useRef(null)
       const subagentDesc = typeof useProjection === 'function' ? useProjection('subagent') : undefined
+      const liveContextPressure = typeof useProjection === 'function' ? useProjection('contextPressure') : undefined
+
+      React.useEffect(() => {
+        if (!childId || !liveContextPressure) return
+        const occ = computeContextOccupancy(liveContextPressure)
+        if (occ) recordSessionContextStats(childId, occ)
+      }, [childId, liveContextPressure])
+
+      React.useEffect(() => {
+        if (!childId) return undefined
+        let bucket = composerInsertListeners.get(childId)
+        if (!bucket) {
+          bucket = new Set()
+          composerInsertListeners.set(childId, bucket)
+        }
+        const onInsert = (nextVal) => {
+          setPromptTextState(nextVal)
+          try { textareaRef.current?.focus?.() } catch {}
+        }
+        bucket.add(onInsert)
+        return () => {
+          bucket.delete(onInsert)
+          if (bucket.size === 0) composerInsertListeners.delete(childId)
+        }
+      }, [childId])
 
       const setPromptText = React.useCallback((next) => {
         setPromptTextState((prev) => {
@@ -5658,12 +5738,17 @@ window.__ModuleLoader__.load({
       const live = useHubLiveSession(isAcp ? sid : '')
       if (!isAcp || !live) return null
       const status = live.status || (live.running ? 'working' : 'idle')
-      const showStatus = status === 'blocked' || status === 'working' || status === 'done' || status === 'error'
+      const showStatus = status === 'blocked' || status === 'working' || status === 'retrying' || status === 'done' || status === 'error'
       const meta = SESSION_STATUS_META[status] || SESSION_STATUS_META.idle
       if (!showStatus && !live.warm) return null
       return h('span', { className: 'acpSideTrail' },
         showStatus
-          ? h('span', { className: `acpSidePill ${meta.cls}`, title: `ACP 状态：${meta.label}` },
+          ? h('span', {
+            className: `acpSidePill ${meta.cls}`,
+            title: status === 'error' && live.lastErrorMessage
+              ? `ACP 状态：${meta.label} — ${live.lastErrorMessage}`
+              : `ACP 状态：${meta.label}`,
+          },
             h('span', { className: 'acpStDot', 'aria-hidden': 'true' }),
             status === 'blocked' ? '审批' : meta.label)
           : null,
@@ -5696,10 +5781,21 @@ window.__ModuleLoader__.load({
       const [returnErr, setReturnErr] = React.useState('')
       // Holds draft-fallback handoff text when no DSH session could be created so it is never discarded.
       const [returnDraftText, setReturnDraftText] = React.useState('')
+      const [forkOpen, setForkOpen] = React.useState(false)
+      const [forkPopPos, setForkPopPos] = React.useState({ top: 48, right: 16 })
+      const [forkAgent, setForkAgent] = React.useState('')
+      const [forkPrompt, setForkPrompt] = React.useState('')
+      const [forkWorktree, setForkWorktree] = React.useState(false)
+      const [forkTargetRepo, setForkTargetRepo] = React.useState('')
+      const [forking, setForking] = React.useState(false)
+      const [forkErr, setForkErr] = React.useState('')
+      const [retryNow, setRetryNow] = React.useState(() => Date.now())
       const btnRef = React.useRef(null)
       const popRef = React.useRef(null)
       const returnBtnRef = React.useRef(null)
       const returnPopRef = React.useRef(null)
+      const forkBtnRef = React.useRef(null)
+      const forkPopRef = React.useRef(null)
 
       React.useEffect(() => {
         setOpen(false)
@@ -5711,10 +5807,16 @@ window.__ModuleLoader__.load({
         setReturnPrompt('')
         setReturnErr('')
         setReturnDraftText('')
+        setForkOpen(false)
+        setForkAgent('')
+        setForkPrompt('')
+        setForkWorktree(false)
+        setForkTargetRepo('')
+        setForkErr('')
       }, [sid])
 
       React.useEffect(() => {
-        if (!open || isAcp) return undefined
+        if ((!open || isAcp) && !(forkOpen && isAcp)) return undefined
         let alive = true
         const load = (force) => {
           void fetchUnifiedCatalogCached(force).then((list) => {
@@ -5723,6 +5825,13 @@ window.__ModuleLoader__.load({
             setTargetAgent((prev) => {
               if (prev) return prev
               const preferred = list.find(e => e.agentId === 'antigravity' && e.ready) || list.find(e => e.ready) || list[0]
+              return preferred ? preferred.agentId : ''
+            })
+            setForkAgent((prev) => {
+              if (prev) return prev
+              const curId = live?.agentId || ''
+              if (curId && list.some(e => e.agentId === curId && e.ready)) return curId
+              const preferred = list.find(e => e.ready) || list[0]
               return preferred ? preferred.agentId : ''
             })
           })
@@ -5735,20 +5844,23 @@ window.__ModuleLoader__.load({
           alive = false
           unsubscribe()
         }
-      }, [open, isAcp])
+      }, [open, forkOpen, isAcp, live?.agentId])
 
       React.useEffect(() => {
-        if ((!open && !returnOpen) || typeof window === 'undefined') return undefined
+        if ((!open && !returnOpen && !forkOpen) || typeof window === 'undefined') return undefined
         const onDown = (e) => {
           if (popRef.current?.contains(e.target) || btnRef.current?.contains(e.target)) return
           if (returnPopRef.current?.contains(e.target) || returnBtnRef.current?.contains(e.target)) return
+          if (forkPopRef.current?.contains(e.target) || forkBtnRef.current?.contains(e.target)) return
           setOpen(false)
           setReturnOpen(false)
+          setForkOpen(false)
         }
         const onKey = (e) => {
           if (e.key === 'Escape') {
             setOpen(false)
             setReturnOpen(false)
+            setForkOpen(false)
           }
         }
         window.addEventListener('mousedown', onDown)
@@ -5757,7 +5869,14 @@ window.__ModuleLoader__.load({
           window.removeEventListener('mousedown', onDown)
           window.removeEventListener('keydown', onKey)
         }
-      }, [open, returnOpen])
+      }, [open, returnOpen, forkOpen])
+
+      React.useEffect(() => {
+        if (!live?.quotaRetryPending || !live?.quotaRetry?.retryAt) return undefined
+        setRetryNow(Date.now())
+        const id = setInterval(() => setRetryNow(Date.now()), 1000)
+        return () => clearInterval(id)
+      }, [live?.quotaRetryPending, live?.quotaRetry?.retryAt])
 
       if (!sid) return null
 
@@ -5891,13 +6010,166 @@ window.__ModuleLoader__.load({
             }, returning ? '交接中…' : '携带上下文交回 DSH')))
           : null
 
+        const ctxStat = contextPressureBySession.get(sid) || null
+        const effectiveTokens = ctxStat?.tokens || Number(live?.lastContextTokens || 0)
+        const effectivePercent = ctxStat?.percent || (Number(live?.lastContextWindow || 0) > 0
+          ? Math.round((effectiveTokens / Number(live.lastContextWindow)) * 100)
+          : 0)
+        const highContextWarn = Boolean(
+          effectiveTokens >= 250000
+          || effectivePercent >= 70
+          || Number(live?.turn || live?.round || 0) >= 15,
+        )
+        const retryInfo = live?.quotaRetry || null
+        const retryRemainSec = retryInfo?.retryAt ? Math.max(0, Math.ceil((retryInfo.retryAt - retryNow) / 1000)) : 0
+
+        const toggleForkOpen = () => {
+          if (!forkOpen && forkBtnRef.current && typeof forkBtnRef.current.getBoundingClientRect === 'function') {
+            const rect = forkBtnRef.current.getBoundingClientRect()
+            const right = Math.max(12, Math.round((window.innerWidth || 1200) - rect.right))
+            setForkPopPos({ top: Math.round(rect.bottom + 6), right })
+          }
+          setForkErr('')
+          setOpen(false)
+          setReturnOpen(false)
+          setForkOpen(v => !v)
+        }
+
+        const handleForkSession = async () => {
+          if (forking) return
+          setForking(true)
+          setForkErr('')
+          try {
+            const res = await request(API_FORK, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                sourceChildId: sid,
+                agentId: forkAgent || live?.agentId || '',
+                prompt: forkPrompt.trim(),
+                isolation: forkWorktree ? 'worktree' : 'none',
+                targetRepo: forkWorktree ? forkTargetRepo.trim() : '',
+              }),
+            })
+            if (res?.childId) {
+              setForkOpen(false)
+              setForkPrompt('')
+              const workspace = runtimeCtx?.get?.('uiWorkspace')
+              const sessions = runtimeCtx?.get?.('sessions')
+              if (res.session) seedSessionInfoCache(res.childId, res.session)
+              await refreshHostSessionsList(sessions)
+              try {
+                if (typeof workspace?.openSession === 'function') workspace.openSession(res.childId)
+              } catch {}
+            } else {
+              setForkErr(String(res?.error || '未能派生新 ACP 会话'))
+            }
+          } catch (fErr) {
+            setForkErr(String(fErr?.message ?? fErr))
+          } finally {
+            setForking(false)
+          }
+        }
+
+        const forkPopEl = forkOpen
+          ? h('div', {
+            ref: forkPopRef,
+            className: 'acpHdrPop',
+            role: 'dialog',
+            'aria-label': '精简续接 / Fork 新 ACP 会话',
+            style: { top: `${forkPopPos.top}px`, right: `${forkPopPos.right}px` },
+          },
+          h('div', { className: 'acpHdrPopHead' },
+            h('span', null, '精简续接 / Fork 新 ACP 会话'),
+            h('button', { type: 'button', className: 'acpInPendingCancel', onClick: () => setForkOpen(false) }, '关闭')),
+          h('div', { className: 'acpHubHint', style: { marginBottom: '8px' } },
+            '按 4 类指针（关键文件、已定/否决决策、带出处数字、未决待办）浓缩当前进度并派生干净新会话，自动记入会话图谱「派生」边。'),
+          forkErr ? h('div', { className: 'acpHubAlertErr', style: { marginBottom: '8px' } }, forkErr) : null,
+          h('div', { className: 'acpHdrPopField' },
+            h('label', { className: 'acpHubLabel' }, '目标引擎'),
+            h('select', {
+              className: 'acpDraftSelect',
+              value: forkAgent || live?.agentId || '',
+              onChange: e => setForkAgent(e.target.value),
+            },
+            engines.filter(e => e.ready).length > 0
+              ? engines.filter(e => e.ready).map(e => h('option', { key: e.agentId, value: e.agentId }, e.name || e.agentId))
+              : h('option', { value: live?.agentId || '' }, live?.label || live?.agentId || '当前引擎'))),
+          h('div', { className: 'acpHdrPopField' },
+            h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px', cursor: 'pointer' } },
+              h('input', {
+                type: 'checkbox',
+                checked: forkWorktree,
+                onChange: e => setForkWorktree(Boolean(e.target.checked)),
+              }),
+              '在独立 Git Worktree 中运行（多仓父目录可填子仓名）'),
+            forkWorktree
+              ? h('input', {
+                type: 'text',
+                className: 'acpHubInput',
+                style: { marginTop: '5px', width: '100%' },
+                value: forkTargetRepo,
+                placeholder: '可选子仓名，如 quant-system 或 dsh-acp-hub（单仓留空）',
+                onChange: e => setForkTargetRepo(e.target.value),
+              })
+              : null),
+          h('div', { className: 'acpHdrPopField' },
+            h('label', { className: 'acpHubLabel' }, '分支指示（可选）'),
+            h('textarea', {
+              className: 'acpHubTextarea',
+              style: { minHeight: '54px' },
+              rows: 2,
+              value: forkPrompt,
+              placeholder: '留空则按精简续接继续当前任务；或输入另一套改法思路…',
+              disabled: forking,
+              onChange: e => setForkPrompt(e.target.value),
+            })),
+          h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: '8px' } },
+            h('button', { type: 'button', className: 'acpHubBtn acpHubBtnSm', disabled: forking, onClick: () => setForkOpen(false) }, '取消'),
+            h('button', {
+              type: 'button',
+              className: 'acpHubBtn acpHubBtnPrimary acpHubBtnSm',
+              disabled: forking,
+              onClick: () => void handleForkSession(),
+            }, forking ? '派生中…' : '创建精简续接会话')))
+          : null
+
         return h('span', { className: 'acpHdrWrap', style: { gap: '6px' } },
+          live?.quotaRetryPending
+            ? h('button', {
+              type: 'button',
+              className: 'acpHdrBtn acpHdrBtnWarn',
+              title: retryInfo?.mode === 'fallback-agent'
+                ? `已触发限额，正在切至 ${retryInfo.targetLabel || '备选引擎'} 续跑（点击可取消）`
+                : `已触发限额，等待自动重试（约 ${retryRemainSec}s，第 ${retryInfo?.attempt || 1}/${retryInfo?.maxRetries || 1} 次），点击可取消`,
+              onClick: async () => {
+                try {
+                  await request(API_CANCEL, {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({ childId: sid }),
+                  })
+                } catch {}
+              },
+            }, retryInfo?.mode === 'fallback-agent'
+              ? `⏳ 切引擎重试 · 取消`
+              : `⏳ 等待重试${retryRemainSec > 0 ? ` ${retryRemainSec}s` : ''} · 取消`)
+            : null,
           h('button', {
             type: 'button',
             className: 'acpHdrBtn',
             title: '在右侧栏打开 ACP 控制台（实时状态、快照与 Diff 回滚）',
             onClick: openRightConsole,
           }, 'ACP 面板'),
+          h('button', {
+            ref: forkBtnRef,
+            type: 'button',
+            className: `acpHdrBtn${highContextWarn ? ' acpHdrBtnWarn' : ''}`,
+            title: highContextWarn
+              ? '当前会话轮次较多或上下文接近 25 万 token 护栏，建议点击精简续接开干净新会话省缓存 Token'
+              : '携带精简 4 类指针派生新 ACP 会话（支持换引擎或开 Worktree）',
+            onClick: toggleForkOpen,
+          }, highContextWarn ? '⚡ 精简续接' : '精简续接'),
           h('button', {
             ref: returnBtnRef,
             type: 'button',
@@ -5927,13 +6199,16 @@ window.__ModuleLoader__.load({
             : null,
           returnPopEl && ReactDOM?.createPortal && typeof document !== 'undefined' && document.body
             ? ReactDOM.createPortal(returnPopEl, document.body)
-            : returnPopEl)
+            : returnPopEl,
+          forkPopEl && ReactDOM?.createPortal && typeof document !== 'undefined' && document.body
+            ? ReactDOM.createPortal(forkPopEl, document.body)
+            : forkPopEl)
       }
 
       // On regular DSH main sessions: 1-click "移交 ACP" + live child-task badge
       const childTasks = allLiveSessions.filter(s => s.parentSessionId === sid || s.handoffFromSessionId === sid)
       const blockedCount = childTasks.filter(s => s.status === 'blocked' || Boolean(s.pendingPermission)).length
-      const runningCount = childTasks.filter(s => s.running || s.status === 'working').length
+      const runningCount = childTasks.filter(s => s.running || s.status === 'working' || s.status === 'retrying' || Boolean(s.quotaRetryPending)).length
       const selectedEng = engines.find(e => e.agentId === targetAgent) || engines[0] || null
       const modelOptions = Array.isArray(selectedEng?.models) ? selectedEng.models : []
 
@@ -6608,6 +6883,144 @@ window.__ModuleLoader__.load({
           : null)
     }
 
+    function AcpFileDiffPanel({ childId, turn, file, onClose }) {
+      const [data, setData] = React.useState(null)
+      const [loading, setLoading] = React.useState(true)
+      const [err, setErr] = React.useState('')
+      const [selStart, setSelStart] = React.useState(null)
+      const [selEnd, setSelEnd] = React.useState(null)
+      const [noteText, setNoteText] = React.useState('')
+      const [sending, setSending] = React.useState(false)
+      const [feedback, setFeedback] = React.useState('')
+
+      React.useEffect(() => {
+        let alive = true
+        setLoading(true)
+        setErr('')
+        setSelStart(null)
+        setSelEnd(null)
+        setFeedback('')
+        const qs = `childId=${encodeURIComponent(childId)}&turn=${encodeURIComponent(String(turn))}&file=${encodeURIComponent(file)}`
+        void request(`${API_FILE_DIFF}?${qs}`)
+          .then((res) => {
+            if (!alive) return
+            if (res?.ok) setData(res)
+            else setErr(String(res?.error || '无法读取文件 Diff'))
+          })
+          .catch((e) => {
+            if (alive) setErr(String(e?.message ?? e))
+          })
+          .finally(() => {
+            if (alive) setLoading(false)
+          })
+        return () => { alive = false }
+      }, [childId, turn, file])
+
+      const onRowClick = (lineNo, e) => {
+        if (!lineNo) return
+        if (e?.shiftKey && selStart !== null) {
+          setSelEnd(lineNo)
+        } else if (selStart !== null && selEnd === null && selStart !== lineNo) {
+          setSelEnd(lineNo)
+        } else {
+          setSelStart(lineNo)
+          setSelEnd(null)
+        }
+      }
+
+      const rangeRef = (() => {
+        if (selStart === null) return file
+        const lo = selEnd !== null ? Math.min(selStart, selEnd) : selStart
+        const hi = selEnd !== null ? Math.max(selStart, selEnd) : selStart
+        return lo === hi ? `${file}:L${lo}` : `${file}:L${lo}-L${hi}`
+      })()
+
+      const buildCommentText = () => (noteText.trim() ? `${rangeRef} ${noteText.trim()}` : rangeRef)
+
+      const handleInsert = () => {
+        const res = insertIntoAcpComposer(childId, buildCommentText())
+        setFeedback(res?.insertedLive
+          ? `已插入输入框 (${rangeRef})`
+          : `已写入该会话草稿 (${rangeRef})`)
+        setTimeout(() => setFeedback(''), 2200)
+      }
+
+      const handleSendNow = async () => {
+        const msg = buildCommentText()
+        if (!msg || sending) return
+        setSending(true)
+        setErr('')
+        try {
+          await request(API_FOLLOWUP, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ childId, prompt: msg }),
+          })
+          setNoteText('')
+          setFeedback('已直接回发给当前 ACP 会话')
+        } catch (sendErr) {
+          setErr(String(sendErr?.message ?? sendErr))
+        } finally {
+          setSending(false)
+        }
+      }
+
+      const loSel = selStart !== null ? (selEnd !== null ? Math.min(selStart, selEnd) : selStart) : null
+      const hiSel = selStart !== null ? (selEnd !== null ? Math.max(selStart, selEnd) : selStart) : null
+
+      return h('div', { className: 'acpDiffPanel' },
+        h('div', { className: 'acpDiffHead' },
+          h('span', null, `${file}${data ? ` (+${data.additions || 0} / -${data.deletions || 0}${data.truncated ? ` · 已截断显示前 ${data.displayedCodeLines ?? data.lines?.length ?? 0}/${data.totalCodeLines ?? '?'} 代码行` : ''})` : ''}`),
+          h('button', { type: 'button', className: 'acpHubBtn acpHubBtnXs', onClick: onClose }, '收起 Diff')),
+        loading
+          ? h('div', { style: { padding: '8px 10px', fontSize: '11.5px' } }, '正在加载行级 Diff…')
+          : (err
+            ? h('div', { style: { padding: '8px 10px', color: 'var(--dsw-alias-state-error-primary, #ef4444)' } }, err)
+            : (!data?.lines?.length
+              ? h('div', { style: { padding: '8px 10px', fontSize: '11.5px' } }, '该文件无文本行级 Diff（可能为二进制或空改动）')
+              : h('div', { className: 'acpDiffBody' },
+                data.lines.map((ln, idx) => {
+                  const lineNo = ln.newLine || ln.oldLine || null
+                  const isSel = lineNo !== null && loSel !== null && lineNo >= loSel && lineNo <= hiSel
+                  const cls = ln.type === 'hunk'
+                    ? 'acpDiffRow acpDiffRowHunk'
+                    : `acpDiffRow${ln.type === 'add' ? ' acpDiffRowAdd' : (ln.type === 'del' ? ' acpDiffRowDel' : '')}${isSel ? ' acpDiffRowSel' : ''}`
+                  const sig = ln.type === 'add' ? '+' : (ln.type === 'del' ? '-' : (ln.type === 'hunk' ? '@@' : ' '))
+                  return h('div', {
+                    key: `${idx}:${lineNo || ''}`,
+                    className: cls,
+                    title: lineNo ? '单击选行，再点另一行选范围' : '',
+                    onClick: e => (ln.type !== 'hunk' ? onRowClick(lineNo, e) : undefined),
+                  },
+                  h('span', { className: 'acpDiffLn' }, ln.type === 'hunk' ? '' : String(lineNo || '')),
+                  h('span', { className: 'acpDiffSig' }, ln.type === 'hunk' ? '' : sig),
+                  h('span', { className: 'acpDiffTxt' }, ln.text))
+                })))),
+        !loading && !err && data?.lines?.length > 0
+          ? h('div', { className: 'acpDiffActionBar' },
+            h('span', { style: { fontFamily: 'monospace', fontSize: '11px', fontWeight: 600 } }, rangeRef),
+            h('input', {
+              type: 'text',
+              className: 'acpDiffNoteInput',
+              value: noteText,
+              placeholder: '写一句修改意见（可选，点击上方代码行可选行号范围）',
+              onChange: e => setNoteText(e.target.value),
+            }),
+            h('button', {
+              type: 'button',
+              className: 'acpHubBtn acpHubBtnXs',
+              onClick: handleInsert,
+            }, '插入输入框'),
+            h('button', {
+              type: 'button',
+              className: 'acpHubBtn acpHubBtnPrimary acpHubBtnXs',
+              disabled: sending,
+              onClick: () => void handleSendNow(),
+            }, sending ? '发送中…' : '直接回发'),
+            feedback ? h('span', { style: { fontSize: '11px', color: '#059669' } }, feedback) : null)
+          : null)
+    }
+
     function AcpTurnCheckpointTail({ sessionId, turn, openFile }) {
       const sid = typeof sessionId === 'string' ? sessionId : ''
       const isAcp = sid.startsWith('session-acp-')
@@ -6615,10 +7028,14 @@ window.__ModuleLoader__.load({
       const live = useHubLiveSession(isAcp ? sid : '')
       const [restoring, setRestoring] = React.useState(false)
       const [pendingRestore, setPendingRestore] = React.useState(null)
+      const [openDiffFile, setOpenDiffFile] = React.useState('')
+      const [showAllFiles, setShowAllFiles] = React.useState(false)
       const [err, setErr] = React.useState('')
 
       React.useEffect(() => {
         setPendingRestore(null)
+        setOpenDiffFile('')
+        setShowAllFiles(false)
         setErr('')
       }, [sid, turnNo])
 
@@ -6693,21 +7110,52 @@ window.__ModuleLoader__.load({
           : null,
         Array.isArray(diff.files) && diff.files.length > 0
           ? h('div', { className: 'acpTurnTailFiles' },
-            diff.files.slice(0, 10).map((f) => {
+            (showAllFiles ? diff.files : diff.files.slice(0, 10)).map((f) => {
               const isDeleted = String(f.status || '').toUpperCase() === 'D'
               const targetPath = f.openPath || f.path
-              return h('button', {
-                key: `${f.status}:${f.path}`,
+              const isDiffOpen = openDiffFile === targetPath
+              return h('span', { key: `${f.status}:${f.path}`, className: 'acpDiffChip' },
+                h('button', {
+                  type: 'button',
+                  className: 'acpTurnFileBtn',
+                  style: { border: 0, borderRadius: 0 },
+                  disabled: isDeleted,
+                  title: isDeleted ? `已删除：${f.path}` : `${f.status} ${f.path}`,
+                  onClick: () => {
+                    if (isDeleted) return
+                    try { if (typeof openFile === 'function') openFile(targetPath) } catch {}
+                  },
+                }, `${f.status} ${f.path}`),
+                preCk?.treeSha
+                  ? h('button', {
+                    type: 'button',
+                    className: `acpDiffChipBtn${isDiffOpen ? ' acpDiffChipBtnActive' : ''}`,
+                    title: '展开行级 Diff 并点击行号插入批注引用',
+                    onClick: () => setOpenDiffFile(cur => (cur === targetPath ? '' : targetPath)),
+                  }, isDiffOpen ? '收起' : 'Diff')
+                  : null)
+            }),
+            diff.files.length > 10
+              ? h('button', {
                 type: 'button',
-                className: 'acpTurnFileBtn',
-                disabled: isDeleted,
-                title: isDeleted ? `已删除：${f.path}` : `${f.status} ${f.path}`,
-                onClick: () => {
-                  if (isDeleted) return
-                  try { if (typeof openFile === 'function') openFile(targetPath) } catch {}
-                },
-              }, `${f.status} ${f.path}`)
-            }))
+                className: 'acpHubBtn acpHubBtnXs',
+                onClick: () => setShowAllFiles(v => !v),
+              }, showAllFiles ? '收起文件列表' : `展开全部 ${diff.files.length} 个文件`)
+              : null,
+            diff.filesTruncated && diff.totalFilesCount > diff.files.length
+              ? h('span', { className: 'acpCkMeta', style: { alignSelf: 'center' } },
+                diff.countUnavailable
+                  ? `（至少 ${diff.totalFilesCount} 个变更文件，仅展示前 ${diff.files.length} 个）`
+                  : `（共 ${diff.totalFilesCount} 个变更文件，仅展示前 ${diff.files.length} 个）`)
+              : null)
+          : null,
+        openDiffFile
+          ? h(AcpFileDiffPanel, {
+            childId: sid,
+            turn: turnNo,
+            file: openDiffFile,
+            onClose: () => setOpenDiffFile(''),
+          })
           : null)
     }
 
@@ -6910,6 +7358,8 @@ window.__ModuleLoader__.load({
         formatQuotaResetTime,
         antigravityQuotaCache,
         AcpTurnCheckpointTail,
+        AcpFileDiffPanel,
+        insertIntoAcpComposer,
         selectAcpSubagentComposer,
         selectNativeReadOnlySubagent,
         ensureStylesInjected,

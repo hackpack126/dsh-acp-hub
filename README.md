@@ -22,6 +22,12 @@ Observable ACP (Agent Client Protocol) delegation hub for **DeepSeek Harness** (
   - Merges active DSH host MCPs (from runtime Cordis `loader` and `cordis.patch.yml`) with each client's local MCP config (supports ZCode, MiniMax, CodeBuddy, OpenCode, Codex TOML, Claude Code, and Qoder), redacting credentials from UI APIs.
   - Automatically locks (`checked` + `disabled`) MCP servers already enabled in the target client and skips duplicate injection at `session/new` / `session/resume`, while letting you inject disabled or DSH-only MCPs per delegation session.
   - Inspects native MCP servers and local Skills side-by-side with read-only true-source jump actions (`open`, Finder reveal). Automatically detects optional local tools (`Magpie.app` and `Skills Hub` on `127.0.0.1:7799`) when installed on macOS.
+- **v0.8.0 Upgrades / 新特性**
+  - **Umbrella Multi-Repo Checkpoints**：父工作区本身无 `.git` 时自动发现一级子仓库，生成复合快照、分仓汇总 diff 与按需单仓回滚。
+  - **Line-Level Diff & Inline Comments**：每轮变更卡支持展开行级 Diff、点选行范围写批注，一键拼装 `file:L12-L18` 回发该 ACP 会话。
+  - **Carry-Over Fork & Context Guardrail**：从任意 ACP 会话一键派生精简续接分支（可换引擎/模型或隔离到子仓 Worktree），并在上下文超过 250k token 或 15 轮时主动预警。
+  - **Quota-Exhausted Auto Recovery**：支持识别 429 / 限额 / 余额不足等报错，按策略自动等待重试（含实时倒计时与侧栏 `retrying` 徽标）或降级切换备用引擎。
+  - **Event-Driven Notifications**：权限待审批、长轮次完成、失败、限额重试时触发飞书 / 企微 / 钉钉 / ntfy / 通用 Webhook 或 Windows 桌面通知（零外部依赖，配置独立落盘于 `~/.dsh/acp-hub-ops.json`）。
 
 ---
 
@@ -69,15 +75,17 @@ You can also add any custom ACP-compatible command line directly from the **ACP 
 
 ## Installation / 安装
 
-Install from GitHub using DeepSeek Harness CLI (`dsh`):
+- **DSH Desktop**：打开 **DSH 设置 → 插件 → 安装插件**，填入仓库地址：
+  `github:hackpack126/dsh-acp-hub`（或 `https://github.com/hackpack126/dsh-acp-hub`），安装后重启 DSH。
+- **DSH CLI（如 `web` / `tui` profile）**：
 
 ```sh
-dsh plugin add github:hackpack126/dsh-acp-hub
+dsh plugin --profile web add github:hackpack126/dsh-acp-hub
 ```
 
-Or add the repository URL in **DSH Settings → Plugins**. Restart DeepSeek Harness (or reload the desktop profile) after installing, then open **ACP Hub** from the sidebar panel list to add and enable agents.
-
-> Note: User agent settings persist in `~/.dsh/acp-hub.json` (and automatically migrate from legacy `~/.dsh/acp-mirror.json` if present).
+> 若通过 `link:` 本地目录方式开发挂载，请先在插件目录执行一次 `npm install` 安装依赖（`@agentclientprotocol/sdk`、`zod`）。
+> 配套图谱与全文检索插件见 [`dsh-session-atlas`](https://github.com/hackpack126/dsh-session-atlas)。
+> Note: User agent settings persist in `~/.dsh/acp-hub.json`; notification and quota-recovery settings persist separately in `~/.dsh/acp-hub-ops.json`.
 
 ---
 

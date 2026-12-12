@@ -1,5 +1,5 @@
 /**
- * dsh-acp-hub v0.7.1
+ * dsh-acp-hub v0.8.0
  *
  * Observable ACP delegation hub for DeepSeek Harness:
  * - Configurable same-session continuation (`allowResume`: strict clean-slate isolation when off;
@@ -41,7 +41,7 @@ import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from 'no
 import { Readable, Writable } from 'node:stream'
 import { constants as zlibConstants, zstdCompressSync, zstdDecompressSync } from 'node:zlib'
 import { client as createAcpClientApp, methods, ndJsonStream, PROTOCOL_VERSION } from '@agentclientprotocol/sdk'
-import { buildContextBridge, clipText, extractTextFromContent, formatContextBridgePrefix } from './lib/context-bridge.js'
+import { buildContextBridge, clipText, extractTextFromContent, formatCarryoverForkPrefix, formatContextBridgePrefix } from './lib/context-bridge.js'
 import { createCheckpointService, runGitSync } from './lib/checkpoints.js'
 import { createWorktreeService } from './lib/worktree.js'
 import {
@@ -49,7 +49,19 @@ import {
   syncSubagentAllowedModelsInPatch,
   watchDesktopModelsSync,
 } from './lib/profile-sync.js'
-import { createQuotaService, parseAntigravityQuotaOutput } from './lib/quota.js'
+import {
+  DEFAULT_QUOTA_POLICY,
+  classifyQuotaExhaustedError,
+  createQuotaService,
+  normalizeQuotaPolicy,
+  parseAntigravityQuotaOutput,
+} from './lib/quota.js'
+import {
+  DEFAULT_NOTIFICATION_SETTINGS,
+  createNotifierService,
+  normalizeNotificationSettings,
+  validateHttpUrl,
+} from './lib/notifier.js'
 import {
   SETTLEMENT_DEFAULTS,
   buildBatchNotice,
@@ -72,6 +84,7 @@ import {
 export {
   buildContextBridge,
   formatContextBridgePrefix,
+  formatCarryoverForkPrefix,
   subscribeHubEvents,
   emitHubEvent,
   closeAllSseSubscribers,
@@ -79,6 +92,10 @@ export {
   isBoilerplateSessionTitle,
   parseAntigravityQuotaOutput,
   createQuotaService,
+  classifyQuotaExhaustedError,
+  normalizeQuotaPolicy,
+  normalizeNotificationSettings,
+  createNotifierService,
 }
 
 /**
@@ -295,7 +312,7 @@ const MINIMAX_SESSION_ID_RE = /^mvs_[A-Za-z0-9_-]+$/
 const RESERVED_TOOL_NAMES = new Set([
   'read', 'write', 'edit', 'bash', 'glob', 'grep', 'subagent', 'subagent_fork',
   'delegate_acp', 'list_acp_agents', 'acp_set_model', 'acp_delete_session', 'acp_hibernate',
-  'acp_checkpoints', 'acp_inspect', 'handoff_to_acp', 'handoff_from_acp', 'acp-stop', 'acp-handoff',
+  'acp_checkpoints', 'acp_inspect', 'acp_fork_session', 'handoff_to_acp', 'handoff_from_acp', 'acp-stop', 'acp-handoff',
   'list_roster_agents', 'delegate_to_roster_agent',
 ])
 const MAX_STORED_SESSIONS = 300
@@ -325,6 +342,34 @@ function dshHomeRoot() {
 
 function hubSettingsPath() {
   return join(dshHomeRoot(), 'acp-hub.json')
+}
+
+function hubOpsSettingsPath() {
+  return join(dshHomeRoot(), 'acp-hub-ops.json')
+}
+
+export function readHubOpsSettings() {
+  const doc = readJsonSafe(hubOpsSettingsPath(), {})
+  return {
+    notifications: normalizeNotificationSettings(doc?.notifications),
+    quotaPolicy: normalizeQuotaPolicy(doc?.quotaPolicy),
+  }
+}
+
+export function writeHubOpsSettings(patch = {}) {
+  const cur = readHubOpsSettings()
+  const next = {
+    version: 1,
+    notifications: patch.notifications !== undefined
+      ? normalizeNotificationSettings({ ...cur.notifications, ...patch.notifications })
+      : cur.notifications,
+    quotaPolicy: patch.quotaPolicy !== undefined
+      ? normalizeQuotaPolicy({ ...cur.quotaPolicy, ...patch.quotaPolicy })
+      : cur.quotaPolicy,
+    updatedAt: Date.now(),
+  }
+  atomicWriteJson(hubOpsSettingsPath(), next)
+  return next
 }
 
 function legacyMirrorSettingsPath() {
@@ -2615,10 +2660,15 @@ function readContinuationLedger() {
 // recreate the ledger row it just removed.
 const deletedSessionIds = new Set()
 
-function recordContinuationEntry(childId, record) {
+function recordContinuationEntry(childId, record, { preserveUpdatedAt = false } = {}) {
   if (deletedSessionIds.has(childId)) return
   const sessions = readContinuationLedger()
-  sessions[childId] = { ...(sessions[childId] ?? {}), ...record, updatedAt: Date.now() }
+  const prev = sessions[childId] ?? {}
+  sessions[childId] = {
+    ...prev,
+    ...record,
+    updatedAt: preserveUpdatedAt && prev.updatedAt ? prev.updatedAt : Date.now(),
+  }
   const entries = Object.entries(sessions)
     .sort(([, a], [, b]) => (b?.updatedAt ?? 0) - (a?.updatedAt ?? 0))
     .slice(0, MAX_STORED_SESSIONS)
@@ -4312,9 +4362,10 @@ export function applySessionAutoTitle(ctx, session, rawPrompt, fallbackTitle = '
  * no live run and no settled turn — never started, or hibernated before its first turn — cannot
  * be observed, and reporting it as `idle` would be a guess that hides a broken session.
  */
-export function deriveHerdrSessionStatus(childId, activeRun = null, ledgerRecord = null, hasPendingPerm = false) {
+export function deriveHerdrSessionStatus(childId, activeRun = null, ledgerRecord = null, hasPendingPerm = false, hasPendingQuotaRetry = false) {
   if (hasPendingPerm || (activeRun && activeRun.status === 'blocked')) return 'blocked'
   if (activeRun) return 'working'
+  if (hasPendingQuotaRetry) return 'retrying'
   if (ledgerRecord?.unseenDone) return 'done'
   if (ledgerRecord?.lastStopReason && ledgerRecord.lastStopReason !== 'completed' && ledgerRecord?.unseenError) {
     return 'error'
@@ -4339,6 +4390,9 @@ export async function hibernateWarmSession(childId, reason = 'idle-timeout', { i
   // Approvals waiting on a process that is about to die can never be answered:
   // resolve them first so neither the Promise nor its 5-minute timer leaks.
   cancelAllPendingPermissions(childId)
+  if (reason !== 'run-finally' && reason !== 'turn-error') {
+    cancelPendingQuotaRetry(childId)
+  }
   if (!warm) return false
   clearWarmSessionIdleTimer(warm)
   warmSessions.delete(childId)
@@ -4585,10 +4639,71 @@ export const captureGitCheckpoint = checkpointService.captureGitCheckpoint
 export const captureGitCheckpointAsync = checkpointService.captureGitCheckpointAsync
 export const summarizeGitCheckpointDiff = checkpointService.summarizeGitCheckpointDiff
 export const summarizeGitCheckpointDiffAsync = checkpointService.summarizeGitCheckpointDiffAsync
+export const getGitCheckpointFileDiffAsync = checkpointService.getGitCheckpointFileDiffAsync
 export const restoreGitCheckpoint = checkpointService.restoreGitCheckpoint
 export const restoreGitCheckpointAsync = checkpointService.restoreGitCheckpointAsync
 
 const quotaService = createQuotaService()
+const notifierService = createNotifierService({
+  getSettings: () => readHubOpsSettings().notifications,
+})
+const pendingQuotaRetryTimers = new Map()
+
+export function registerPendingQuotaRetry(childId, entry) {
+  if (!childId || !entry) return
+  pendingQuotaRetryTimers.set(childId, entry)
+  recordContinuationEntry(childId, {
+    unseenError: false,
+    quotaRetryAt: Number(entry.retryAt || 0),
+    quotaRetryPid: process.pid,
+  })
+  emitHubEvent('session', { childId, phase: 'quota-retry-scheduled' })
+}
+
+export function cancelPendingQuotaRetry(childId, { markError = false } = {}) {
+  const clearEntry = (cid, entry) => {
+    clearTimeout(entry?.timer || entry)
+    pendingQuotaRetryTimers.delete(cid)
+    if (!deletedSessionIds.has(cid) && lookupContinuationEntry(cid)) {
+      recordContinuationEntry(cid, {
+        quotaRetryAt: 0,
+        quotaRetryPid: 0,
+        ...(markError ? {
+          unseenError: true,
+          lastStopReason: 'error',
+          ...(entry?.errorText ? { lastErrorMessage: entry.errorText } : {}),
+        } : {}),
+      }, { preserveUpdatedAt: true })
+    } else {
+      emitHubEvent('session', { childId: cid, phase: 'quota-retry-cancelled' })
+    }
+  }
+  if (childId === 'all') {
+    let n = 0
+    for (const [cid, entry] of Array.from(pendingQuotaRetryTimers.entries())) {
+      clearEntry(cid, entry)
+      n += 1
+    }
+    return n
+  }
+  const entry = pendingQuotaRetryTimers.get(childId)
+  if (!entry) return 0
+  clearEntry(childId, entry)
+  return 1
+}
+
+function getPendingQuotaRetryInfo(childId) {
+  const entry = pendingQuotaRetryTimers.get(childId)
+  if (!entry) return null
+  return {
+    retryAt: entry.retryAt || 0,
+    mode: entry.mode || 'wait-retry',
+    targetLabel: entry.targetLabel || '',
+    attempt: entry.attempt || 1,
+    maxRetries: entry.maxRetries || 1,
+    pattern: entry.pattern || '',
+  }
+}
 
 function invalidateDshAcpModels(reason = 'profile-sync') {
   modelCatalogCache.clear()
@@ -4828,9 +4943,9 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
   let worktreeInfo = priorRecord?.worktree && typeof priorRecord.worktree === 'object' ? priorRecord.worktree : null
   let createdFreshWorktree = false
   let cwd = baseCwd
-  if (!priorRecord && options.isolation === 'worktree') {
+  if (options.isolation === 'worktree' && !worktreeInfo && (!priorRecord || Number(priorRecord.turn ?? 0) === 0)) {
     try {
-      worktreeInfo = createChildWorktree(baseCwd, targetChildId)
+      worktreeInfo = createChildWorktree(baseCwd, targetChildId, { targetRepo: options.targetRepo })
       createdFreshWorktree = true
       cwd = worktreeInfo.path
       if (worktreeInfo.subdirMissing) {
@@ -5152,12 +5267,16 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
     cancel: cancelRun,
   })
   startingRuns.delete(targetChildId)
+  cancelPendingQuotaRetry(childId)
+  recordContinuationEntry(childId, {
+    activePid: process.pid,
+    activeSince: startedAt,
+    quotaRetryAt: 0,
+    quotaRetryPid: 0,
+    lastErrorMessage: '',
+    ...(priorRecord?.unseenDone || priorRecord?.unseenError ? { unseenDone: false, unseenError: false } : {}),
+  })
   emitHubEvent('session', { childId, phase: 'started' })
-
-  // Clear unseen badges when starting a new turn
-  if (priorRecord?.unseenDone || priorRecord?.unseenError) {
-    recordContinuationEntry(childId, { unseenDone: false, unseenError: false })
-  }
 
   // Pre-turn checkpoint (T3-style hidden git ref, temp index => zero branch pollution; async so host never blocks)
   const preCheckpoint = await captureGitCheckpointAsync(cwd, childId, turnNo, 'pre')
@@ -5334,6 +5453,14 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
           resolve: settlePermission,
         })
         emitHubEvent('permission', { childId, requestId, action: 'asked' })
+        void notifierService.notifyEvent({
+          kind: 'permission',
+          childId,
+          title: autoTitle || activeSpec.name,
+          agentId: activeAgentKey,
+          turn: turnNo,
+          detail: toolTitle || '需要权限审批',
+        }).catch(() => {})
       })
     }
     if (reject) return Promise.resolve({ outcome: { outcome: 'selected', optionId: reject.optionId } })
@@ -5588,8 +5715,8 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
       )
     }
 
-    if (bridgeUsed?.hasContent || pendingRollbackNotice) {
-      const prefix = formatContextBridgePrefix(
+    if (options.initialBridgePrefix || bridgeUsed?.hasContent || pendingRollbackNotice) {
+      const prefix = options.initialBridgePrefix || formatContextBridgePrefix(
         bridgeUsed?.bridge || { version: 1, fromSeq: -1, throughSeq: effectiveBridgeMaxSeq, rollingSummary: '', recentTurns: [], taskState: '', unfinishedPlan: '', keyFiles: [], toolResults: [], truncated: false },
         {
           fromEngine: bridgeFromLabel,
@@ -5718,8 +5845,16 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
         // Advance this engine's incremental ContextBridge cursor after turn settlement
         const settledSeq = sessionLatestSeq(childSession)
         const latestLedger = lookupContinuationEntry(childId)
+        const settledCtxTokens = Number(
+          state.contextUsage?.used
+          ?? state.contextUsage?.totalTokens
+          ?? finalUsage?.promptTokens
+          ?? ((finalUsage?.uncachedInputTokens || 0) + (finalUsage?.cacheReadTokens || 0) + (finalUsage?.cacheWriteTokens || 0)),
+        ) || 0
         if (latestLedger && Number(latestLedger.generation ?? 0) === runGeneration) {
           recordContinuationEntry(childId, {
+            ...(settledCtxTokens > 0 ? { lastContextTokens: settledCtxTokens } : {}),
+            ...(lastContextWindow > 0 ? { lastContextWindow } : {}),
             remoteSessions: {
               ...(latestLedger.remoteSessions ?? {}),
               [activeAgentKey]: {
@@ -5897,6 +6032,8 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
                 ? await summarizeGitCheckpointDiffAsync(cwd, preCheckpoint.treeSha, postCheckpoint.treeSha, {
                   untrackedExcluded: preCheckpoint.includesUntracked === false
                     || postCheckpoint.includesUntracked === false,
+                  preCheckpoint,
+                  postCheckpoint,
                 })
                 : null
               if (deletedSessionIds.has(childId)) return null
@@ -5953,6 +6090,15 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
               bridgeFallbackText: buildBridgeFallbackText(),
             })
           }
+          void notifierService.notifyEvent({
+            kind: 'done',
+            childId,
+            title: autoTitle || activeSpec.name,
+            agentId: activeAgentKey,
+            turn: turnNo,
+            durationMs: Date.now() - startedAt,
+            diffStat: diffForNotice?.stat || '',
+          }).catch(() => {})
         })()
       } catch (error) {
         state.finished = true
@@ -5980,11 +6126,131 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
         // A failed/aborted turn may have left the child in an unknown state: hibernate it
         keepWarm = false
         await hibernateWarmSession(childId, state.cancelled ? 'turn-cancelled' : 'turn-error')
+        const errMsgSummary = state.cancelled ? '' : clipText(String(error?.message ?? error), 240)
         recordContinuationEntry(childId, {
           unseenError: stop !== 'aborted',
           lastStopReason: stop,
           lastTurnAt: Date.now(),
+          ...(errMsgSummary ? { lastErrorMessage: errMsgSummary } : {}),
         })
+        if (!state.cancelled && !deletedSessionIds.has(childId)) {
+          const errMsgText = String(error?.message ?? error)
+          const quotaHit = classifyQuotaExhaustedError(errMsgText)
+          const qPolicy = readHubOpsSettings().quotaPolicy
+          const attemptNo = Number(options.quotaRetryCount || 0)
+          let quotaHandled = false
+          if (quotaHit.isQuotaError && qPolicy.mode !== 'fail' && attemptNo < qPolicy.maxRetries) {
+            if (qPolicy.mode === 'fallback-agent' && qPolicy.fallbackAgentId && qPolicy.fallbackAgentId !== activeAgentKey && options.agentsMap) {
+              const fbSpec = options.agentsMap.get(qPolicy.fallbackAgentId)
+              if (fbSpec && fbSpec.enabled !== false) {
+                quotaHandled = true
+                const nextSpec = qPolicy.fallbackModel ? { ...fbSpec, model: qPolicy.fallbackModel } : fbSpec
+                void notifierService.notifyEvent({
+                  kind: 'quota',
+                  childId,
+                  title: autoTitle || activeSpec.name,
+                  agentId: activeAgentKey,
+                  turn: turnNo,
+                  detail: `触发限额 (${quotaHit.matchedPattern})，已自动切至 ${nextSpec.name} 续跑`,
+                }).catch(() => {})
+                const retryAt = Date.now() + 400
+                const preserveFirstTurnBridge = turnNo === 1
+                const fallbackTimer = setTimeout(() => {
+                  pendingQuotaRetryTimers.delete(childId)
+                  if (!deletedSessionIds.has(childId) && lookupContinuationEntry(childId)) {
+                    recordContinuationEntry(childId, { quotaRetryAt: 0, quotaRetryPid: 0 })
+                  }
+                  if (deletedSessionIds.has(childId) || activeRuns.has(childId)) return
+                  recordContinuationEntry(childId, {
+                    pendingSwitch: {
+                      agentId: nextSpec.id,
+                      model: nextSpec.model || '',
+                      reasoning: nextSpec.reasoning || '',
+                    },
+                  })
+                  void runAcp(parentAgentOrNull, ctx, nextSpec, rawTask, nextSpec.id, toolName, {
+                    ...options,
+                    resumeChildId: childId,
+                    isolation: 'none',
+                    quotaRetryCount: attemptNo + 1,
+                    initialBridge: preserveFirstTurnBridge ? options.initialBridge : undefined,
+                    initialBridgePrefix: preserveFirstTurnBridge ? options.initialBridgePrefix : undefined,
+                  }).catch((fbErr) => {
+                    ctx.logger?.warn?.(`acp-hub: quota fallback run for ${childId} failed: ${String(fbErr?.message ?? fbErr)}`)
+                  })
+                }, 400)
+                fallbackTimer.unref?.()
+                registerPendingQuotaRetry(childId, {
+                  timer: fallbackTimer,
+                  retryAt,
+                  mode: 'fallback-agent',
+                  targetLabel: nextSpec.name,
+                  attempt: attemptNo + 1,
+                  maxRetries: qPolicy.maxRetries,
+                  pattern: quotaHit.matchedPattern,
+                  errorText: errMsgSummary,
+                })
+              }
+            } else if (qPolicy.mode === 'wait-retry') {
+              const maxWaitMs = qPolicy.maxWaitMinutes * 60 * 1000
+              const rawWait = quotaHit.retryAfterMs && quotaHit.retryAfterMs > 0 ? quotaHit.retryAfterMs : 60_000
+              if (rawWait <= maxWaitMs) {
+                quotaHandled = true
+                const waitMs = Math.max(5000, Math.min(maxWaitMs, rawWait))
+                const waitSec = Math.ceil(waitMs / 1000)
+                const retryAt = Date.now() + waitMs
+                const preserveFirstTurnBridge = turnNo === 1
+                void notifierService.notifyEvent({
+                  kind: 'quota',
+                  childId,
+                  title: autoTitle || activeSpec.name,
+                  agentId: activeAgentKey,
+                  turn: turnNo,
+                  detail: `触发限额 (${quotaHit.matchedPattern})，将在 ${waitSec}s 后自动重试（第 ${attemptNo + 1}/${qPolicy.maxRetries} 次）`,
+                }).catch(() => {})
+                const retryTimer = setTimeout(() => {
+                  pendingQuotaRetryTimers.delete(childId)
+                  if (!deletedSessionIds.has(childId) && lookupContinuationEntry(childId)) {
+                    recordContinuationEntry(childId, { quotaRetryAt: 0, quotaRetryPid: 0 })
+                  }
+                  if (deletedSessionIds.has(childId) || activeRuns.has(childId)) return
+                  void runAcp(parentAgentOrNull, ctx, activeSpec, rawTask, activeAgentKey, toolName, {
+                    ...options,
+                    resumeChildId: childId,
+                    isolation: 'none',
+                    quotaRetryCount: attemptNo + 1,
+                    initialBridge: preserveFirstTurnBridge ? options.initialBridge : undefined,
+                    initialBridgePrefix: preserveFirstTurnBridge ? options.initialBridgePrefix : undefined,
+                  }).catch((reErr) => {
+                    ctx.logger?.warn?.(`acp-hub: quota retry run for ${childId} failed: ${String(reErr?.message ?? reErr)}`)
+                  })
+                }, waitMs)
+                retryTimer.unref?.()
+                registerPendingQuotaRetry(childId, {
+                  timer: retryTimer,
+                  retryAt,
+                  mode: 'wait-retry',
+                  targetLabel: activeSpec.name,
+                  attempt: attemptNo + 1,
+                  maxRetries: qPolicy.maxRetries,
+                  pattern: quotaHit.matchedPattern,
+                  errorText: errMsgSummary,
+                })
+              }
+            }
+          }
+          if (!quotaHandled) {
+            void notifierService.notifyEvent({
+              kind: 'error',
+              childId,
+              title: autoTitle || activeSpec.name,
+              agentId: activeAgentKey,
+              turn: turnNo,
+              durationMs: Date.now() - startedAt,
+              detail: errMsgText,
+            }).catch(() => {})
+          }
+        }
         publishMirrorStatus(ctx, mirrorAgent, 'idle')
         const targetParent = notifyParent ? resolveParentAgent() : null
         // A failed or cancelled member still has to settle its batch slot, otherwise the
@@ -6040,6 +6306,9 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
         }
         if (activeRuns.get(childId)?.generation === runGeneration) {
           activeRuns.delete(childId)
+          if (!deletedSessionIds.has(childId) && lookupContinuationEntry(childId)) {
+            recordContinuationEntry(childId, { activePid: 0, activeSince: 0 })
+          }
         }
         emitHubEvent('session', { childId, phase: 'settled' })
         await persistence?.close?.()
@@ -6077,6 +6346,9 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
     }
     if (activeRuns.get(childId)?.generation === runGeneration) {
       activeRuns.delete(childId)
+      if (!deletedSessionIds.has(childId) && lookupContinuationEntry(childId)) {
+        recordContinuationEntry(childId, { activePid: 0, activeSince: 0 })
+      }
     }
     untrackRunCwd(childId)
     // A run that failed BEFORE the prompt was dispatched never let the agent touch the worktree,
@@ -6805,6 +7077,7 @@ export async function deleteAcpSession(ctx, rawChildId, { permanent = false } = 
       await new Promise(resolve => setTimeout(resolve, 100))
     }
   }
+  cancelPendingQuotaRetry(childId)
   cancelAllPendingPermissions(childId)
   await hibernateWarmSession(childId, 'session-deleted', { immediate: true })
 
@@ -7775,6 +8048,153 @@ export function buildDefaultAgentOptions(ctx) {
     get reasoningEffort() {
       return readSelection()?.reasoningEffort
     },
+  }
+}
+
+/**
+ * Carry-over Fork: ACP session -> fresh standalone ACP session with 4-pointer compact bridge.
+ * Records `forkedFromSessionId` in the continuation ledger so Session Atlas draws a `fork` edge.
+ */
+export async function forkAcpSession(ctx, agentsMap, {
+  sourceChildId = '',
+  agentId = '',
+  model = '',
+  reasoning = '',
+  prompt = '',
+  isolation = 'none',
+  targetRepo = '',
+  location = 'project',
+  runAcpFn = runAcp,
+} = {}) {
+  const srcId = String(sourceChildId ?? '').trim()
+  if (!srcId) throw new Error('sourceChildId 不能为空')
+  const srcLedger = lookupContinuationEntry(srcId)
+  const cleanAgentId = String(agentId || srcLedger?.agentId || '').trim().toLowerCase()
+  const enabledList = Array.from(agentsMap.values()).filter(a => a.enabled !== false)
+  const spec = cleanAgentId
+    ? agentsMap.get(cleanAgentId)
+    : (agentsMap.get('antigravity') && agentsMap.get('antigravity').enabled !== false
+      ? agentsMap.get('antigravity')
+      : enabledList[0])
+  if (!spec || spec.enabled === false) {
+    throw new Error(cleanAgentId ? `ACP 智能体 "${cleanAgentId}" 不存在或已停用` : '当前没有已启用的 ACP 智能体')
+  }
+  const resolvedCommand = resolveExecutable(spec.command)
+  if (!resolvedCommand) {
+    throw new Error(`找不到可执行命令 "${spec.command}"`)
+  }
+  const source = await readSourceSessionForHandoff(ctx, srcId)
+  const initialBridge = source.events.length > 0
+    ? buildContextBridge(source.events, -1, 14_000)
+    : { bridge: null, hasContent: false, throughSeq: -1 }
+
+  // If the source session ran inside an ephemeral worktree, resolve the forked session's cwd
+  // back to the owning repository (only when it exists on disk; never return a missing subdir).
+  const srcOwnerCwd = (() => {
+    const ownerRepo = srcLedger?.worktree?.ownerRepo || ''
+    if (!ownerRepo) return ''
+    if (srcLedger.worktree.relSubdir) {
+      const sub = join(ownerRepo, srcLedger.worktree.relSubdir)
+      if (existsSync(sub)) return sub
+    }
+    return existsSync(ownerRepo) ? ownerRepo : ''
+  })()
+  const rawCwdCandidates = [srcOwnerCwd, srcLedger?.cwd, source.cwd, spec.cwd, resolveDefaultWorkspaceCwd(ctx)]
+  const cwd = rawCwdCandidates.find(p => typeof p === 'string' && p.trim() && existsSync(p.trim()))
+    || resolveDefaultWorkspaceCwd(ctx)
+  const effectiveModel = typeof model === 'string' && model.trim() ? model.trim() : (srcLedger?.agentId === spec.id && srcLedger?.model ? srcLedger.model : (spec.model || ''))
+  const effectiveReasoning = typeof reasoning === 'string' && reasoning.trim() ? reasoning.trim() : (srcLedger?.agentId === spec.id && srcLedger?.reasoning ? srcLedger.reasoning : (spec.reasoning || ''))
+  const userPrompt = String(prompt ?? '').trim()
+  const effectivePrompt = userPrompt || '请承接上方精简续接上下文（保留文件路径、已定/否决决策、带出处数字与待办），简述现状并继续推进。'
+
+  const baseTitle = String(srcLedger?.title || source.title || '').replace(/^Fork\s*·\s*/i, '').trim()
+  const sessionTitle = userPrompt
+    ? `Fork · ${spec.name} · ${clipText(userPrompt, 36)}`
+    : `Fork · ${baseTitle || spec.name}`
+
+  const normalizedLocation = location === 'ad-hoc' ? 'ad-hoc' : 'project'
+  const childId = `session-acp-${randomUUID()}`
+
+  const agentPreset = await resolveDefaultAgentPresetId(ctx)
+  const acquired = await acquireChildSession(ctx, childId, false, {
+    cwd,
+    ...(agentPreset ? { agentPreset } : {}),
+  }, 0)
+  setSessionTitle(ctx, acquired.childSession, sessionTitle)
+  try { await ctx.sessions?.flush?.(acquired.childSession) } catch {}
+  await acquired.persistence?.close?.()
+  if (normalizedLocation === 'project') await ensureWorkspaceProject(ctx, cwd, childId)
+
+  const initialBridgePrefix = formatCarryoverForkPrefix(initialBridge, {
+    fromSessionId: srcId,
+    fromTitle: baseTitle,
+    fromAgent: srcLedger?.agentId || 'acp',
+    toAgent: spec.id,
+    cwd,
+    diffStat: srcLedger?.lastCheckpointDiff?.stat || '',
+    worktreePath: srcLedger?.worktree?.path || '',
+  })
+
+  recordContinuationEntry(childId, {
+    remoteSessionId: '',
+    remoteSessions: {},
+    parentSessionId: '',
+    handoffFromSessionId: '',
+    forkedFromSessionId: srcId,
+    agentId: spec.id,
+    label: spec.name,
+    title: sessionTitle,
+    model: effectiveModel,
+    reasoning: effectiveReasoning,
+    pendingSwitch: null,
+    generation: 1,
+    standalone: true,
+    cwd,
+    location: normalizedLocation,
+    canResume: true,
+    turn: 0,
+    unseenDone: false,
+    unseenError: false,
+  })
+
+  const effectiveSpec = {
+    ...spec,
+    model: effectiveModel,
+    reasoning: effectiveReasoning,
+  }
+  let started
+  try {
+    started = await runAcpFn(null, ctx, effectiveSpec, effectivePrompt, spec.id, 'acp_fork_session', {
+      resumeChildId: childId,
+      standalone: true,
+      notifyParent: false,
+      cwd,
+      isolation: isolation === 'worktree' ? 'worktree' : 'none',
+      targetRepo: String(targetRepo ?? '').trim(),
+      agentsMap,
+      initialBridge,
+      initialBridgePrefix,
+      initialBridgeFrom: `fork:${srcId.slice(0, 20)}`,
+    })
+  } catch (forkErr) {
+    // Roll back empty turn-0 zombie session if startup (e.g. bad worktree targetRepo) fails.
+    const ledgerNow = lookupContinuationEntry(childId)
+    if (ledgerNow && Number(ledgerNow.turn ?? 0) === 0 && !activeRuns.has(childId)) {
+      try { await deleteAcpSession(ctx, childId, { permanent: true }) } catch {}
+    }
+    throw forkErr
+  }
+  return {
+    childId,
+    forkedFromSessionId: srcId,
+    agentId: spec.id,
+    label: spec.name,
+    title: sessionTitle,
+    model: effectiveModel,
+    reasoning: effectiveReasoning,
+    cwd,
+    hasBridge: Boolean(initialBridgePrefix),
+    round: started?.round ?? 1,
   }
 }
 
@@ -8769,14 +9189,17 @@ export function apply(ctx, config = {}) {
         const target = typeof rawInput === 'string' ? rawInput.trim() : ''
         if (!target || target === 'all') {
           const count = activeRuns.size
-          if (count === 0) return { kind: 'success', text: '当前没有正在运行的 ACP 子任务。' }
+          const retries = cancelPendingQuotaRetry('all', { markError: true })
+          if (count === 0 && retries === 0) return { kind: 'success', text: '当前没有正在运行或等待重试的 ACP 子任务。' }
           for (const [, run] of activeRuns) run.cancel('command-stop-all')
-          return { kind: 'success', text: `已发送取消信号给 ${count} 个运行中的 ACP 子任务。` }
+          return { kind: 'success', text: `已发送取消信号给 ${count} 个运行中任务${retries > 0 ? `及 ${retries} 个等待重试任务` : ''}。` }
         }
         const hit = Array.from(activeRuns.values()).find(r => r.childId === target || r.childId.startsWith(target))
-        if (!hit) return { kind: 'error', text: `未找到运行中的子会话 "${target}"` }
-        hit.cancel('command-stop')
-        return { kind: 'success', text: `已停止 ${hit.label}（${hit.childId}）。` }
+        const ledgerHit = lookupContinuationEntry(target)
+        const cancelledRetry = cancelPendingQuotaRetry(hit?.childId || ledgerHit?.childId || target, { markError: true })
+        if (!hit && !cancelledRetry) return { kind: 'error', text: `未找到运行中的子会话 "${target}"` }
+        if (hit) hit.cancel('command-stop')
+        return { kind: 'success', text: hit ? `已停止 ${hit.label}（${hit.childId}）。` : `已取消等待重试任务（${ledgerHit?.childId || target}）。` }
       },
     }), 'acp-hub: /acp-stop command')
   }
@@ -8852,6 +9275,12 @@ export function apply(ctx, config = {}) {
       running: Boolean(active),
       parentSessionId: active?.parentSessionId ?? rec?.parentSessionId ?? '',
       handoffFromSessionId: rec?.handoffFromSessionId ?? '',
+      forkedFromSessionId: rec?.forkedFromSessionId ?? '',
+      quotaRetryPending: pendingQuotaRetryTimers.has(cid),
+      quotaRetry: getPendingQuotaRetryInfo(cid),
+      lastErrorMessage: rec?.lastErrorMessage ?? '',
+      lastContextTokens: Number(rec?.lastContextTokens ?? 0),
+      lastContextWindow: Number(rec?.lastContextWindow ?? 0),
       agentId,
       label: active?.label || spec?.name || rec?.label || (agentId || 'ACP'),
       title: rec?.title ?? '',
@@ -8869,7 +9298,7 @@ export function apply(ctx, config = {}) {
       allowResume,
       remoteResumable: Boolean(rec?.canResume || rec?.standalone),
       canResume,
-      status: deriveHerdrSessionStatus(cid, active, rec, Boolean(pendingPerm)),
+      status: deriveHerdrSessionStatus(cid, active, rec, Boolean(pendingPerm), pendingQuotaRetryTimers.has(cid)),
       warm: Boolean(warm && !warm.disposed),
       hibernated: Boolean(rec?.hibernatedAt) && !warm,
       checkpoints: Array.isArray(rec?.checkpoints) ? rec.checkpoints.slice(-24) : [],
@@ -9550,7 +9979,7 @@ export function apply(ctx, config = {}) {
         const body = await readJsonBody(request)
         const childId = typeof body?.childId === 'string' ? body.childId.trim() : ''
         if (childId === 'all') {
-          let stopped = 0
+          let stopped = cancelPendingQuotaRetry('all', { markError: true })
           for (const [, run] of activeRuns) {
             if (run.cancel('ui-cancel-all')) stopped += 1
           }
@@ -9558,10 +9987,11 @@ export function apply(ctx, config = {}) {
         }
         const ledger = lookupContinuationEntry(childId)
         const canonicalId = ledger?.childId || childId
+        const cancelledRetry = cancelPendingQuotaRetry(canonicalId, { markError: true })
         const hit = activeRuns.get(canonicalId)
-        if (!hit) return jsonResponse(200, { ok: false, error: '该子任务已结束或不存在' })
-        hit.cancel('ui-cancel')
-        return jsonResponse(200, { ok: true, stopped: 1 })
+        if (!hit && !cancelledRetry) return jsonResponse(200, { ok: false, error: '该子任务已结束或不存在' })
+        if (hit) hit.cancel('ui-cancel')
+        return jsonResponse(200, { ok: true, stopped: (hit ? 1 : 0) + cancelledRetry })
       },
     },
     {
@@ -9743,7 +10173,10 @@ export function apply(ctx, config = {}) {
             await hibernateWarmSession(canonicalId, 'checkpoint-restore', { immediate: true })
             discardedProviderSession = true
           }
-          const result = await restoreGitCheckpointAsync(cwd, canonicalId, targetTreeSha, { includesUntracked })
+          const result = await restoreGitCheckpointAsync(cwd, canonicalId, targetTreeSha, {
+            includesUntracked,
+            snapshot,
+          })
           if (discardedProviderSession) {
             const sourceForCutoff = await readSourceSessionForHandoff(ctx, canonicalId)
             let cutoffSeq = -1
@@ -9911,11 +10344,195 @@ export function apply(ctx, config = {}) {
         return jsonResponse(200, { agentId: 'antigravity', ...result })
       },
     },
+    {
+      path: '/api/acp-hub.file-diff',
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        const url = new URL(request.url, 'http://acp-hub.invalid')
+        const rawChildId = (url.searchParams.get('childId') ?? '').trim()
+        const filePath = (url.searchParams.get('file') ?? '').trim()
+        const reqTurn = Number(url.searchParams.get('turn') ?? 0)
+        if (!rawChildId || !filePath) {
+          return jsonResponse(200, { ok: false, error: 'childId 和 file 参数不能为空' })
+        }
+        const ledger = lookupContinuationEntry(rawChildId)
+        if (!ledger) return jsonResponse(200, { ok: false, error: '未找到该 ACP 会话记录' })
+        const cps = Array.isArray(ledger.checkpoints) ? ledger.checkpoints : []
+        const targetTurn = reqTurn > 0
+          ? reqTurn
+          : Math.max(0, ...cps.filter(c => c.stage === 'post').map(c => Number(c.turn || 0)))
+        const preCp = cps.find(c => Number(c.turn) === targetTurn && c.stage === 'pre') || null
+        const postCp = cps.find(c => Number(c.turn) === targetTurn && c.stage === 'post') || null
+        if (!preCp || !postCp) {
+          return jsonResponse(200, { ok: false, error: `未找到第 ${targetTurn || '?'} 轮的 pre/post 快照` })
+        }
+        const diffRes = await getGitCheckpointFileDiffAsync(
+          ledger.cwd || process.cwd(),
+          preCp.treeSha,
+          postCp.treeSha,
+          filePath,
+          { preCheckpoint: preCp, postCheckpoint: postCp },
+        )
+        return jsonResponse(200, { ...diffRes, turn: targetTurn, childId: ledger.childId })
+      },
+    },
+    {
+      path: '/api/acp-hub.fork',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        const body = await readJsonBody(request)
+        try {
+          const result = await forkAcpSession(ctx, agentsMap, {
+            sourceChildId: typeof body?.sourceChildId === 'string' ? body.sourceChildId : '',
+            agentId: typeof body?.agentId === 'string' ? body.agentId : '',
+            model: typeof body?.model === 'string' ? body.model : '',
+            reasoning: typeof body?.reasoning === 'string' ? body.reasoning : '',
+            prompt: typeof body?.prompt === 'string' ? body.prompt : '',
+            isolation: body?.isolation === 'worktree' ? 'worktree' : 'none',
+            targetRepo: typeof body?.targetRepo === 'string' ? body.targetRepo : '',
+            location: body?.location === 'ad-hoc' ? 'ad-hoc' : 'project',
+          })
+          const ledger = lookupContinuationEntry(result.childId)
+          return jsonResponse(200, {
+            ok: true,
+            ...result,
+            session: buildSessionLiveEntry(result.childId, ledger),
+          })
+        } catch (error) {
+          return jsonResponse(200, { ok: false, error: String(error?.message ?? error) })
+        }
+      },
+    },
+    {
+      path: '/api/acp-hub.notifications',
+      methods: ['GET', 'POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        try {
+          if (request.method === 'POST') {
+            const body = await readJsonBody(request)
+            if (typeof body?.webhookUrl === 'string' && body.webhookUrl.trim()) {
+              const whCheck = validateHttpUrl(body.webhookUrl, { rejectMetadata: true })
+              if (!whCheck.valid) {
+                return jsonResponse(200, { ok: false, error: `Webhook URL 无效：${whCheck.reason}` })
+              }
+            }
+            if (typeof body?.webBaseUrl === 'string' && body.webBaseUrl.trim()) {
+              const webCheck = validateHttpUrl(body.webBaseUrl, { rejectMetadata: true })
+              if (!webCheck.valid) {
+                return jsonResponse(200, { ok: false, error: `Web 入口 URL 无效：${webCheck.reason}` })
+              }
+            }
+            const saved = writeHubOpsSettings({ notifications: body })
+            return jsonResponse(200, {
+              ok: true,
+              notifications: saved.notifications,
+              recentDeliveries: notifierService.getRecentDeliveries(),
+            })
+          }
+          const cur = readHubOpsSettings()
+          return jsonResponse(200, {
+            ok: true,
+            notifications: cur.notifications,
+            recentDeliveries: notifierService.getRecentDeliveries(),
+          })
+        } catch (error) {
+          return jsonResponse(200, { ok: false, error: String(error?.message ?? error) })
+        }
+      },
+    },
+    {
+      path: '/api/acp-hub.notifications-test',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async () => {
+        try {
+          const res = await notifierService.notifyEvent({
+            kind: 'test',
+            childId: 'test',
+            title: '测试推送连通性',
+            agentId: 'acp-hub',
+            turn: 1,
+            detail: '如果你看到这条消息，说明待审批与任务完成推送已配置成功。',
+          })
+          return jsonResponse(200, { ok: res.sent, ...res })
+        } catch (error) {
+          return jsonResponse(200, { ok: false, error: String(error?.message ?? error) })
+        }
+      },
+    },
+    {
+      path: '/api/acp-hub.quota-policy',
+      methods: ['GET', 'POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        try {
+          if (request.method === 'POST') {
+            const body = await readJsonBody(request)
+            const saved = writeHubOpsSettings({ quotaPolicy: body })
+            return jsonResponse(200, { ok: true, quotaPolicy: saved.quotaPolicy })
+          }
+          const cur = readHubOpsSettings()
+          const enabledAgents = Array.from(agentsMap.values())
+            .filter(a => a.enabled !== false)
+            .map(a => ({ id: a.id, name: a.name, model: a.model || '' }))
+          return jsonResponse(200, { ok: true, quotaPolicy: cur.quotaPolicy, agents: enabledAgents })
+        } catch (error) {
+          return jsonResponse(200, { ok: false, error: String(error?.message ?? error) })
+        }
+      },
+    },
+    {
+      path: '/api/acp-hub.unlink-worktree',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        try {
+          const body = await readJsonBody(request)
+          const rawPath = typeof body?.worktreePath === 'string' ? body.worktreePath.trim() : ''
+          if (!rawPath) return jsonResponse(200, { ok: false, error: 'worktreePath 不能为空' })
+          const resolvedTarget = resolve(rawPath)
+          if (existsSync(resolvedTarget) && !body?.force) {
+            return jsonResponse(200, { ok: false, error: 'Worktree 目录仍存在，拒绝解除账本关联' })
+          }
+          const targetNorm = resolvedTarget.toLowerCase()
+          const targetPrefix = targetNorm.endsWith(sep) ? targetNorm : `${targetNorm}${sep}`
+          const isInsideTarget = (p) => {
+            if (!p) return false
+            const norm = resolve(p).toLowerCase()
+            return norm === targetNorm || norm.startsWith(targetPrefix)
+          }
+          const sessions = readContinuationLedger()
+          let updated = 0
+          for (const [cid, rec] of Object.entries(sessions)) {
+            const wtRoot = rec?.worktree?.worktreeRoot || rec?.worktree?.path || ''
+            if (wtRoot && resolve(wtRoot).toLowerCase() === targetNorm) {
+              const ownerRepo = rec?.worktree?.ownerRepo || ''
+              const sub = rec?.worktree?.relSubdir ? join(ownerRepo, rec.worktree.relSubdir) : ''
+              const fallbackCwd = (sub && existsSync(sub)) ? sub : (ownerRepo && existsSync(ownerRepo) ? ownerRepo : '')
+              const cwdWasInWt = isInsideTarget(rec.cwd)
+              recordContinuationEntry(cid, {
+                worktree: null,
+                // If ownerRepo also vanished, clear cwd to null so resume falls back cleanly instead of spawning in a deleted dir.
+                ...(cwdWasInWt ? { cwd: fallbackCwd || null } : {}),
+              }, { preserveUpdatedAt: true })
+              updated += 1
+            }
+          }
+          return jsonResponse(200, { ok: true, updated })
+        } catch (error) {
+          return jsonResponse(200, { ok: false, error: String(error?.message ?? error) })
+        }
+      },
+    },
   ]
 
   for (const route of routes) {
     ctx.effect(() => ctx.connection.fetch.register(route), `acp-hub: ${route.path}`)
   }
+  ctx.effect(() => () => { cancelPendingQuotaRetry('all') }, 'acp-hub: quota retry timers cleanup')
 }
 
 export async function runHostContractSmokeTest() {
@@ -10381,6 +10998,7 @@ export async function runHostContractSmokeTest() {
     assert.equal(deriveHerdrSessionStatus('c1', { status: 'working' }, { unseenDone: true }, false), 'working')
     assert.equal(deriveHerdrSessionStatus('c1', null, { lastStopReason: 'error', unseenError: true, turn: 1 }, false), 'error')
     assert.equal(deriveHerdrSessionStatus('c1', null, { lastStopReason: 'error', unseenError: false, turn: 1 }, false), 'idle')
+    assert.equal(deriveHerdrSessionStatus('c1', null, { lastStopReason: 'error', unseenError: false, turn: 1 }, false, true), 'retrying', 'explicit hasPendingQuotaRetry => retrying')
     assert.equal(deriveHerdrSessionStatus('c1', null, { lastStopReason: 'completed', turn: 2 }, false), 'idle')
     // Unobservable states must NOT be reported as idle.
     assert.equal(deriveHerdrSessionStatus('c1', null, null, false), 'unknown', 'no ledger record => unknown')
