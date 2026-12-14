@@ -1,5 +1,5 @@
 /**
- * dsh-acp-hub v0.8.0
+ * dsh-acp-hub v0.8.1
  *
  * Observable ACP delegation hub for DeepSeek Harness:
  * - Configurable same-session continuation (`allowResume`: strict clean-slate isolation when off;
@@ -77,6 +77,7 @@ import {
   closeAllSseSubscribers,
   deriveSessionTitleFromPrompt,
   emitHubEvent,
+  getHubEventSeq,
   isBoilerplateSessionTitle,
   subscribeHubEvents,
 } from './lib/sse-hub.js'
@@ -474,14 +475,22 @@ function candidateBinDirs() {
   return dirs
 }
 
-function buildRichEnv(extraEnv = {}) {
+function buildRichEnv(extraEnv = {}, family = '') {
   const richPath = candidateBinDirs().join(delimiter)
-  return {
+  const merged = {
     ...process.env,
     PATH: richPath,
     ...(process.platform === 'win32' ? { Path: richPath } : {}),
     ...extraEnv,
   }
+  if (family === 'codex') {
+    const configured = typeof merged.CODEX_PATH === 'string' ? merged.CODEX_PATH.trim() : ''
+    if (!configured || !isExecutableFile(configured)) {
+      const discovered = resolveCodexCliExecutable()
+      if (discovered) merged.CODEX_PATH = discovered
+    }
+  }
+  return merged
 }
 
 const WIN_EXEC_EXT_RE = /\.(?:exe|cmd|bat|com)$/i
@@ -506,6 +515,46 @@ function expandHome(input) {
   if (trimmed === '~') return homedir()
   if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) return join(homedir(), trimmed.slice(2))
   return trimmed
+}
+
+export function resolveCodexCliExecutable(homeOverride = null) {
+  const home = homeOverride || homedir()
+  const exeName = process.platform === 'win32' ? 'codex.exe' : 'codex'
+  if (process.env.CODEX_PATH && isExecutableFile(process.env.CODEX_PATH)) {
+    return process.env.CODEX_PATH
+  }
+  try {
+    const cfgPath = join(home, '.codex', 'config.toml')
+    if (existsSync(cfgPath)) {
+      const raw = readFileSync(cfgPath, 'utf8')
+      const m = /^\s*CODEX_CLI_PATH\s*=\s*['"]([^'"\r\n]+)['"]/m.exec(raw)
+      if (m && m[1]) {
+        const candidate = m[1].replace(/\\\\/g, '\\')
+        if (isExecutableFile(candidate)) return candidate
+      }
+    }
+  } catch {}
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA || join(home, 'AppData', 'Local')
+    const binRoot = join(localAppData, 'OpenAI', 'Codex', 'bin')
+    try {
+      if (existsSync(binRoot)) {
+        const entries = readdirSync(binRoot)
+          .map((name) => {
+            const exe = join(binRoot, name, exeName)
+            try {
+              return isExecutableFile(exe) ? { exe, mtime: statSync(exe).mtimeMs } : null
+            } catch {
+              return null
+            }
+          })
+          .filter(Boolean)
+          .sort((a, b) => b.mtime - a.mtime)
+        if (entries.length > 0) return entries[0].exe
+      }
+    } catch {}
+  }
+  return null
 }
 
 export function resolveAntigravityExecutable(homeOverride = null) {
@@ -2222,7 +2271,7 @@ export function discoverRawHostDshMcpServers(ctx = null, options = {}) {
 
   // 1. Live Cordis Loader tree entries (highest priority)
   try {
-    const loader = ctx?.get?.('loader') ?? ctx?.loader
+    const loader = typeof ctx?.get === 'function' ? ctx.get('loader') : ctx?.loader
     const entries = typeof loader?.entries === 'function' ? loader.entries() : []
     for (const entry of entries) {
       if (!entry || entry.options?.name !== '@deepseek-ai/dsh-mcp-client') continue
@@ -3945,27 +3994,33 @@ export async function applyAcpSelection(ctx, agent, sessionId, spec, initialConf
   }
 
   // 2. Apply model BEFORE reasoning effort so per-model effort validation uses the new model
-  if (typeof spec.model === 'string' && spec.model.length > 0) {
+  const requestedModel = typeof spec.model === 'string' ? spec.model.trim() : ''
+  let modelSwitchError = ''
+  if (requestedModel.length > 0) {
     const modelOpt = findModelConfigOption(latestOptions)
     const modelConfigId = modelOpt?.id || 'model'
-    if (String(modelOpt?.currentValue ?? '') !== spec.model) {
+    if (String(modelOpt?.currentValue ?? '') !== requestedModel) {
       try {
         const resp = await agent.request(methods.agent.session.setConfigOption, {
           sessionId,
           configId: modelConfigId,
-          value: spec.model,
+          value: requestedModel,
         })
         if (Array.isArray(resp?.configOptions)) {
           latestOptions = resp.configOptions
         }
         const postOpt = findModelConfigOption(latestOptions)
-        effectiveModel = String(postOpt?.currentValue ?? spec.model)
+        effectiveModel = String(postOpt?.currentValue ?? requestedModel)
+        if (effectiveModel !== requestedModel) {
+          modelSwitchError = `agent kept ${effectiveModel}`
+        }
       } catch (error) {
-        ctx.logger?.warn?.(`acp-hub: set ${modelConfigId}=${spec.model} failed: ${String(error?.message ?? error)}`)
+        modelSwitchError = String(error?.message ?? error)
+        ctx.logger?.warn?.(`acp-hub: set ${modelConfigId}=${requestedModel} failed: ${modelSwitchError}`)
         effectiveModel = String(modelOpt?.currentValue ?? '')
       }
     } else {
-      effectiveModel = spec.model
+      effectiveModel = requestedModel
     }
   } else {
     const modelOpt = findModelConfigOption(latestOptions)
@@ -4021,7 +4076,7 @@ export async function applyAcpSelection(ctx, agent, sessionId, spec, initialConf
     }
   }
 
-  return { effectiveModel, effectiveReasoning, configOptions: latestOptions }
+  return { effectiveModel, effectiveReasoning, configOptions: latestOptions, modelSwitchError, requestedModel }
 }
 
 export function wrapPersistenceHandle(ctx, session, handle) {
@@ -4105,8 +4160,38 @@ export function computeNextTurnAndRepairOpenTail(session, fallbackPrevTurn = 0) 
 
 export async function acquireChildSession(ctx, childId, isContinuation, createMeta, priorTurn = 0) {
   const persistenceSvc = ctx.get?.('sessionPersistence')
+  const sessionDataSvc = ctx.get?.('sessionData')
+  const hasSessionData = Boolean(
+    sessionDataSvc
+    && typeof sessionDataSvc.create === 'function'
+    && typeof sessionDataSvc.open === 'function',
+  )
 
   const createFreshSession = async (targetId) => {
+    // DSH >=0.3.0 (`@deepseek-ai/dsh-session-data`): SessionStore.prepare(id, opts) was removed;
+    // sessions must be constructed from writable SessionData via ctx.sessionData.create().
+    if (hasSessionData) {
+      const data = await sessionDataSvc.create(targetId, createMeta)
+      let childSession
+      try {
+        childSession = ctx.sessions.prepare(data, { mode: 'create' })
+        // Flush any buffered seed/markers BEFORE enter() so live session/event routing never double-appends.
+        await data.flush?.()
+        ctx.sessions.enter(childSession)
+        ctx.sessions.announce(childSession)
+      } catch (err) {
+        try { await data?.close?.() } catch {}
+        throw err
+      }
+      return {
+        childSession,
+        persistence: wrapPersistenceHandle(ctx, childSession, data),
+        turnNo: 1,
+        isNewSession: true,
+      }
+    }
+
+    // DSH 0.2.x legacy path: SessionStore.prepare(id, { meta }) + manual sessionPersistence handle.
     const childSession = ctx.sessions.prepare(targetId, { meta: createMeta })
     let handle
     if (persistenceSvc && typeof persistenceSvc.create === 'function') {
@@ -4165,7 +4250,26 @@ export async function acquireChildSession(ctx, childId, isContinuation, createMe
     }
   }
 
-  if (persistenceSvc && typeof persistenceSvc.open === 'function') {
+  if (hasSessionData) {
+    let data
+    try {
+      data = await sessionDataSvc.open(childId, { mode: 'write' })
+      childSession = ctx.sessions.prepare(data, { mode: 'restore' })
+      await data.flush?.()
+      ctx.sessions.enter(childSession)
+      ctx.sessions.announce(childSession)
+      const turnNo = computeNextTurnAndRepairOpenTail(childSession, priorTurn)
+      return {
+        childSession,
+        persistence: wrapPersistenceHandle(ctx, childSession, data),
+        turnNo,
+        isNewSession: false,
+      }
+    } catch (err) {
+      try { await data?.close?.() } catch {}
+      ctx.logger?.warn?.(`acp-hub: cold restore ${childId} via sessionData failed, falling back to new session: ${String(err?.message ?? err)}`)
+    }
+  } else if (persistenceSvc && typeof persistenceSvc.open === 'function') {
     try {
       handle = await persistenceSvc.open(childId, 'write')
       const stored = await handle.read()
@@ -4844,12 +4948,15 @@ export function planSessionRouteSwitch(priorRecord, requestedAgentKey, requested
     throw new Error(`目标 ACP 引擎 "${targetAgentKey}" 不存在或已停用，本次发送已阻止（未回退旧引擎）。`)
   }
   const hasExplicitModel = pending && typeof pending.model === 'string' && pending.model.trim().length > 0
+  const hasExplicitDefaultModel = Boolean(pending && typeof pending.model === 'string' && pending.model.trim().length === 0)
   const hasExplicitReasoning = pending && typeof pending.reasoning === 'string'
   const effectiveSpec = {
     ...baseSpec,
     model: hasExplicitModel
       ? pending.model.trim()
-      : (targetAgentKey === priorRecord?.agentId && priorRecord?.model ? priorRecord.model : baseSpec.model),
+      : hasExplicitDefaultModel
+        ? (baseSpec.model || '')
+        : (targetAgentKey === priorRecord?.agentId && priorRecord?.model ? priorRecord.model : baseSpec.model),
     reasoning: hasExplicitReasoning
       ? pending.reasoning.trim()
       : (targetAgentKey === priorRecord?.agentId && priorRecord?.reasoning !== undefined ? priorRecord.reasoning : baseSpec.reasoning),
@@ -5507,7 +5614,7 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
       child = ctx.subprocess.spawn({
         argv: buildSpawnArgv(resolvedCommand, activeSpec.args),
         cwd,
-        env: buildRichEnv(activeSpec.env),
+        env: buildRichEnv(activeSpec.env, family),
         stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' },
         graceMs: 3000,
       })
@@ -5709,10 +5816,17 @@ async function runAcp(parentAgentOrNull, ctx, spec, rawTask, agentKey, toolName,
     } else if (!resumed && turnNo > 1 && priorRecord && !routePlan.isCrossEngine) {
       bridgeUsed = buildContextBridge(childSession, -1, 20_000, effectiveBridgeMaxSeq)
     } else if (routePlan.isModelOrReasoningSwitch && !routePlan.isCrossEngine) {
-      stream.append(
-        'reasoning',
-        `[已热切换模型：${resolvedAppliedModel || activeSpec.name}${resolvedAppliedReasoning ? ` · ${resolvedAppliedReasoning}` : ''}]\n`,
-      )
+      if (appliedSelection.modelSwitchError && appliedSelection.requestedModel && appliedSelection.requestedModel !== resolvedAppliedModel) {
+        stream.append(
+          'reasoning',
+          `[模型热切换未生效：目标 ${appliedSelection.requestedModel} 被客户端拒绝（${appliedSelection.modelSwitchError}），当前仍为 ${resolvedAppliedModel || activeSpec.name}${resolvedAppliedReasoning ? ` · ${resolvedAppliedReasoning}` : ''}]\n`,
+        )
+      } else {
+        stream.append(
+          'reasoning',
+          `[已热切换模型：${resolvedAppliedModel || activeSpec.name}${resolvedAppliedReasoning ? ` · ${resolvedAppliedReasoning}` : ''}]\n`,
+        )
+      }
     }
 
     if (options.initialBridgePrefix || bridgeUsed?.hasContent || pendingRollbackNotice) {
@@ -6599,7 +6713,7 @@ export async function probeAcpCatalog(ctx, spec, { forceRefresh = false, targetM
     const child = ctx.subprocess.spawn({
       argv: buildSpawnArgv(resolvedCommand, spec.args),
       cwd: probeCwd,
-      env: buildRichEnv(spec.env),
+      env: buildRichEnv(spec.env, family),
       stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'ignore' },
       graceMs: 1000,
     })
@@ -7880,9 +7994,27 @@ export async function readSourceSessionForHandoff(ctx, sourceSessionId) {
         title,
       }
     } catch {
-      return { events: [], cwd: '', title: '' }
+      // Fall through to sessionData read fallback when available.
     } finally {
       try { await handle?.close?.() } catch {}
+    }
+  }
+  const sessionDataSvc = ctx?.get?.('sessionData')
+  if (sessionDataSvc && typeof sessionDataSvc.open === 'function') {
+    try {
+      const data = await sessionDataSvc.open(sid, { mode: 'read' })
+      const events = typeof data?.readEvents === 'function'
+        ? await data.readEvents()
+        : (typeof data?.snapshotEvents === 'function' ? data.snapshotEvents() : [])
+      const evList = Array.isArray(events) ? events : []
+      const title = extractLatestSessionTitle(evList) || String(data?.header?.title ?? '').trim()
+      return {
+        events: evList,
+        cwd: data?.header?.cwd || '',
+        title,
+      }
+    } catch {
+      return { events: [], cwd: '', title: '' }
     }
   }
   return { events: [], cwd: '', title: '' }
@@ -8280,14 +8412,25 @@ export async function handoffAcpToDsh(ctx, {
       )
     }
     let targetAgent = agentsSvc?.get?.(requestedTarget) || null
-    if (!targetAgent && typeof agentLoop?.resume === 'function') {
-      // Host signature is `resume(ownerCtx, { resumeSessionId })` — passing a bare string makes
-      // `ownerCtx.effect` throw, which silently broke "return to the origin session" whenever
-      // the source main session was not live in memory (e.g. after a host restart).
-      try {
-        targetAgent = await agentLoop.resume(ctx, { resumeSessionId: requestedTarget })
-      } catch (resumeErr) {
-        ctx?.logger?.warn?.(`acp-hub: resume target session ${requestedTarget} failed: ${String(resumeErr?.message ?? resumeErr)}`)
+    if (!targetAgent) {
+      // DSH >=0.3.0 (and >=0.2.2) canonical entry: `ctx.agents.resume({ resumeSessionId })`
+      // returns `AgentHandle = { agent, dispose }` (`AgentLoop.resume` became private in 0.3.0).
+      if (typeof agentsSvc?.resume === 'function') {
+        try {
+          const resumed = await agentsSvc.resume({ resumeSessionId: requestedTarget })
+          targetAgent = resumed?.agent ?? resumed ?? null
+        } catch (resumeErr) {
+          ctx?.logger?.warn?.(`acp-hub: agents.resume target session ${requestedTarget} failed: ${String(resumeErr?.message ?? resumeErr)}`)
+        }
+      } else if (typeof agentLoop?.resume === 'function') {
+        // Legacy 0.2.x fallback (and unit-test mocks without `agents.resume`).
+        // Host signature is `resume(ownerCtx, { resumeSessionId })` and returns `AgentHandle`.
+        try {
+          const resumed = await agentLoop.resume(ctx, { resumeSessionId: requestedTarget })
+          targetAgent = resumed?.agent ?? resumed ?? null
+        } catch (resumeErr) {
+          ctx?.logger?.warn?.(`acp-hub: resume target session ${requestedTarget} failed: ${String(resumeErr?.message ?? resumeErr)}`)
+        }
       }
     }
     if (targetAgent && typeof targetAgent.followup === 'function') {
@@ -8329,17 +8472,25 @@ export async function handoffAcpToDsh(ctx, {
   // Path B: create a brand-new native DSH main session
   await ensureWorkspaceProject(ctx, repoCwd)
   const agentPreset = await resolveDefaultAgentPresetId(ctx)
-  if (typeof agentLoop?.create === 'function') {
+  const canCreateViaAgents = typeof agentsSvc?.create === 'function'
+  const canCreateViaLoop = typeof agentLoop?.create === 'function'
+  if (canCreateViaAgents || canCreateViaLoop) {
     const newSessionId = `session-${randomUUID()}`
-    // `agentLoop.create(id, options, meta)`: `options` is `AgentOptions`, NOT session meta.
+    const agentOptions = buildDefaultAgentOptions(ctx)
+    const sessionMeta = {
+      cwd: repoCwd,
+      ...(agentPreset ? { agentPreset } : {}),
+    }
+    // Prefer `ctx.agents.create({ sessionId, agentOptions, meta })` (canonical in DSH 0.2.2+ & 0.3.0+),
+    // falling back to `agentLoop.create(id, options, meta)` when only `agentLoop` is provided.
     // A brand-new session has no recorded `model/selection`, and `AgentModel.current()` returns
     // `undefined` unless `options.provider` AND `options.model` are both set — which made the
     // first turn die with `agent "..." has no provider/model`.
     // Getters (not a snapshot) mirror `dsh-api-session-controller` so the route stays live.
-    const createdAgent = await agentLoop.create(newSessionId, buildDefaultAgentOptions(ctx), {
-      cwd: repoCwd,
-      ...(agentPreset ? { agentPreset } : {}),
-    })
+    const createdResult = canCreateViaAgents
+      ? await agentsSvc.create({ sessionId: newSessionId, agentOptions, meta: sessionMeta })
+      : await agentLoop.create(newSessionId, agentOptions, sessionMeta)
+    const createdAgent = createdResult?.agent ?? createdResult
     const createdSession = createdAgent?.session || ctx?.sessions?.get?.(newSessionId)
     if (createdSession) {
       setSessionTitle(ctx, createdSession, dshTitle)
@@ -9327,15 +9478,29 @@ export function apply(ctx, config = {}) {
     return limit > 0 ? entries.slice(0, limit) : entries
   }
 
+  // Cap each SSE response lifetime well below DSH Desktop's 10s update-admission drain
+  // (`installDesktopUpdateTaskControl` awaits all in-flight `/api` responses before installing an
+  // update — see deepseek-harness#13773). Clients reconnect seamlessly with `?after=<seq>`, so
+  // idle rotations do zero work while guaranteeing in-app updates never hit `task inspection timed out`.
+  const SSE_MAX_LIFETIME_MS = 5_000
+
   const routes = [
     {
       path: '/api/acp-hub.events',
       methods: ['GET'],
       requestBody: 'buffered',
       fetch: async (request) => {
+        const url = new URL(request?.url || 'http://acp-hub.invalid/api/acp-hub.events', 'http://acp-hub.invalid')
+        const rawAfter = url.searchParams.get('after')
+        const afterSeq = rawAfter !== null && /^\d+$/.test(rawAfter) ? Number(rawAfter) : -1
+        const rawMaxMs = url.searchParams.get('maxMs')
+        const requestedMaxMs = rawMaxMs !== null && /^\d+$/.test(rawMaxMs) ? Number(rawMaxMs) : SSE_MAX_LIFETIME_MS
+        const maxLifetimeMs = Math.max(200, Math.min(SSE_MAX_LIFETIME_MS, requestedMaxMs))
+
         const encoder = new TextEncoder()
         let unsubscribe = null
         let heartbeat = null
+        let maxAgeTimer = null
         let closed = false
         let abortCleanup = null
         const stream = new ReadableStream({
@@ -9351,6 +9516,10 @@ export function apply(ctx, config = {}) {
             const cleanup = () => {
               if (closed) return
               closed = true
+              if (maxAgeTimer) {
+                clearTimeout(maxAgeTimer)
+                maxAgeTimer = null
+              }
               if (heartbeat) {
                 clearInterval(heartbeat)
                 heartbeat = null
@@ -9366,23 +9535,28 @@ export function apply(ctx, config = {}) {
               try { controller.close() } catch {}
             }
             abortCleanup = cleanup
-            // Immediate snapshot so every mounted UI component (sidebar rows, composer,
-            // delegation cards, panel) hydrates without waiting for any poll interval.
-            safeSend('snapshot', {
-              sessions: buildAllSessionsSnapshot(80),
-              activeCount: activeRuns.size,
-              at: Date.now(),
-            })
+            const initialSeq = getHubEventSeq()
+            // Immediate snapshot on first connect or when events occurred during a rotation gap.
+            // On an idle rotation reconnect (`after === initialSeq`), skip the redundant snapshot.
+            if (afterSeq !== initialSeq) {
+              safeSend('snapshot', {
+                sessions: buildAllSessionsSnapshot(80),
+                activeCount: activeRuns.size,
+                seq: initialSeq,
+                at: Date.now(),
+              })
+            }
             unsubscribe = subscribeHubEvents((ev) => {
               if (ev.type === 'close') {
                 cleanup()
                 return
               }
+              const seq = typeof ev.seq === 'number' ? ev.seq : getHubEventSeq()
               // Hub-wide events must reach the client under their own name. Without these
               // branches they fall through to the generic `snapshot` branch below, so the
               // client's `catalog-invalidated` / trash handlers would never fire.
               if (ev.type === 'catalog-invalidated') {
-                safeSend('catalog-invalidated', { agentId: ev.agentId, reason: ev.reason, at: ev.at })
+                safeSend('catalog-invalidated', { agentId: ev.agentId, reason: ev.reason, seq, at: ev.at })
                 return
               }
               if (ev.type === 'trash-updated' || ev.type === 'session-restored') {
@@ -9390,12 +9564,13 @@ export function apply(ctx, config = {}) {
                   childId: ev.childId,
                   trashId: ev.trashId,
                   purged: ev.purged,
+                  seq,
                   at: ev.at,
                 })
                 return
               }
               if (ev.type === 'session-deleted' && ev.childId) {
-                safeSend('session-deleted', { childId: ev.childId, trashed: ev.trashed, trashId: ev.trashId, at: ev.at })
+                safeSend('session-deleted', { childId: ev.childId, trashed: ev.trashed, trashId: ev.trashId, seq, at: ev.at })
                 return
               }
               if (ev.childId) {
@@ -9405,6 +9580,7 @@ export function apply(ctx, config = {}) {
                     childId: ev.childId,
                     session: buildSessionLiveEntry(ev.childId, rec),
                     activeCount: activeRuns.size,
+                    seq,
                     at: ev.at,
                   })
                   return
@@ -9413,18 +9589,16 @@ export function apply(ctx, config = {}) {
               safeSend('snapshot', {
                 sessions: buildAllSessionsSnapshot(80),
                 activeCount: activeRuns.size,
+                seq,
                 at: ev.at,
               })
             })
-            heartbeat = setInterval(() => {
-              if (closed) return
-              try {
-                controller.enqueue(encoder.encode(`: ping ${Date.now()}\n\n`))
-              } catch {
-                cleanup()
-              }
-            }, 25_000)
-            heartbeat.unref?.()
+            maxAgeTimer = setTimeout(() => {
+              maxAgeTimer = null
+              safeSend('rotate', { reason: 'max-age', seq: getHubEventSeq(), at: Date.now() })
+              cleanup()
+            }, maxLifetimeMs)
+            maxAgeTimer.unref?.()
             if (request?.signal) {
               if (request.signal.aborted) cleanup()
               else request.signal.addEventListener('abort', abortCleanup, { once: true })
@@ -9432,6 +9606,10 @@ export function apply(ctx, config = {}) {
           },
           cancel() {
             closed = true
+            if (maxAgeTimer) {
+              clearTimeout(maxAgeTimer)
+              maxAgeTimer = null
+            }
             if (heartbeat) {
               clearInterval(heartbeat)
               heartbeat = null
@@ -10944,6 +11122,8 @@ export async function runHostContractSmokeTest() {
       [{ id: 'model', category: 'model', currentValue: 'gemini-4-neon', options: [] }],
     )
     assert.equal(failSelRes.effectiveModel, 'gemini-4-neon', 'failed setConfigOption must report actual currentValue')
+    assert.ok(failSelRes.modelSwitchError.includes('model not allowed'), 'failed setConfigOption must surface modelSwitchError')
+    assert.equal(failSelRes.requestedModel, 'non-existent-model')
 
     // 0-based SessionSeq & maxSeq cutoff & most-recent 8 keyFiles
     const zeroBasedEvents = [
@@ -10981,6 +11161,20 @@ export async function runHostContractSmokeTest() {
     assert.equal(crossPlan.isCrossEngine, true)
     assert.equal(crossPlan.targetAgentKey, 'dsh-acp')
     assert.equal(crossPlan.nextGeneration, 3)
+    const defaultResetPlan = planSessionRouteSwitch(
+      {
+        agentId: 'antigravity',
+        model: 'gemini-4-carbon',
+        reasoning: 'low',
+        generation: 1,
+        pendingSwitch: { agentId: 'antigravity', model: '', reasoning: '' },
+      },
+      'antigravity',
+      testAgentsMap.get('antigravity'),
+      testAgentsMap,
+    )
+    assert.equal(defaultResetPlan.effectiveSpec.model, 'gemini-4-neon', 'explicit empty pendingSwitch.model must switch back to agent default model')
+    assert.equal(defaultResetPlan.isModelOrReasoningSwitch, true)
     assert.throws(() => planSessionRouteSwitch(
       { agentId: 'antigravity', pendingSwitch: { agentId: 'disabled-agent', model: '' } },
       'antigravity',

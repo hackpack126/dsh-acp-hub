@@ -645,7 +645,9 @@ window.__ModuleLoader__.load({
       let abortCtrl = null
       let reconnectTimer = null
       let retryMs = 1500
-      const SSE_WATCHDOG_MS = 65_000
+      let lastSeq = -1
+      const SSE_WATCHDOG_MS = 15_000
+      const SSE_ROTATE_DELAY_MS = 150
 
       const notify = () => {
         for (const fn of Array.from(listeners)) {
@@ -659,7 +661,7 @@ window.__ModuleLoader__.load({
         seedSessionInfoCache(sess.childId, sess, { authoritative: true })
       }
 
-      const handleSseBlock = (block) => {
+      const handleSseBlock = (block, state) => {
         if (!block || block.startsWith(':')) return
         let eventName = 'message'
         const dataLines = []
@@ -670,6 +672,13 @@ window.__ModuleLoader__.load({
         if (dataLines.length === 0) return
         let payload
         try { payload = JSON.parse(dataLines.join('\n')) } catch { return }
+        if (typeof payload?.seq === 'number' && Number.isSafeInteger(payload.seq) && payload.seq > lastSeq) {
+          lastSeq = payload.seq
+        }
+        if (eventName === 'rotate') {
+          if (state) state.rotated = true
+          return
+        }
         if (eventName === 'snapshot' && Array.isArray(payload?.sessions)) {
           hydrated = true
           sessions.clear()
@@ -697,10 +706,12 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const scheduleReconnect = () => {
+      const scheduleReconnect = (explicitDelayMs = null) => {
         if (!running || reconnectTimer) return
-        const delay = retryMs
-        retryMs = Math.min(retryMs * 2, 10_000)
+        const delay = typeof explicitDelayMs === 'number' ? explicitDelayMs : retryMs
+        if (typeof explicitDelayMs !== 'number') {
+          retryMs = Math.min(retryMs * 2, 10_000)
+        }
         reconnectTimer = setTimeout(() => {
           reconnectTimer = null
           if (running) void connect()
@@ -716,6 +727,7 @@ window.__ModuleLoader__.load({
         abortCtrl = ctrl
         let reader = null
         let watchdog = null
+        const streamState = { rotated: false }
         const armWatchdog = () => {
           if (watchdog) clearTimeout(watchdog)
           watchdog = setTimeout(() => {
@@ -726,20 +738,24 @@ window.__ModuleLoader__.load({
           }, SSE_WATCHDOG_MS)
         }
         try {
-          const resp = await fetch(API_EVENTS, {
+          const url = hydrated && lastSeq >= 0 ? `${API_EVENTS}?after=${lastSeq}` : API_EVENTS
+          const resp = await fetch(url, {
             credentials: 'same-origin',
             headers: { accept: 'text/event-stream' },
             signal: ctrl.signal,
           })
           if (!resp.ok || !resp.body || typeof resp.body.getReader !== 'function') {
-            connected = false
-            notify()
+            if (connected) {
+              connected = false
+              notify()
+            }
             scheduleReconnect()
             return
           }
+          const wasConnected = connected
           connected = true
           retryMs = 1500
-          notify()
+          if (!wasConnected) notify()
           reader = resp.body.getReader()
           const decoder = new TextDecoder()
           let buf = ''
@@ -753,7 +769,7 @@ window.__ModuleLoader__.load({
             while ((sepIdx = buf.indexOf('\n\n')) !== -1) {
               const block = buf.slice(0, sepIdx).trim()
               buf = buf.slice(sepIdx + 2)
-              if (block) handleSseBlock(block)
+              if (block) handleSseBlock(block, streamState)
             }
           }
         } catch {} finally {
@@ -767,9 +783,17 @@ window.__ModuleLoader__.load({
           }
         }
         if (abortCtrl === ctrl) {
-          connected = false
-          notify()
-          if (running) scheduleReconnect()
+          if (streamState.rotated && running) {
+            // Planned short-lived rotation (keeps DSH Desktop update drain unblocked):
+            // stay marked connected and re-attach seamlessly without backoff.
+            scheduleReconnect(SSE_ROTATE_DELAY_MS)
+          } else {
+            if (connected) {
+              connected = false
+              notify()
+            }
+            if (running) scheduleReconnect()
+          }
         }
       }
 
@@ -1824,7 +1848,7 @@ window.__ModuleLoader__.load({
         }
       } catch {}
       try {
-        const forms = runtimeCtx?.configForms ?? runtimeCtx?.get?.('configForms')
+        const forms = typeof runtimeCtx?.get === 'function' ? runtimeCtx.get('configForms') : runtimeCtx?.configForms
         const uiChatForm = forms?.get?.('ui-chat')
         if (uiChatForm && typeof uiChatForm.getSnapshot === 'function') {
           return { kind: 'form', source: uiChatForm }
@@ -4464,8 +4488,27 @@ window.__ModuleLoader__.load({
         const currentCat = catalogs[targetAgentId]
         const preCheck = resolveReasoningForModel(currentCat, nextModel)
         const modelEntry = (currentCat?.models || []).find(m => m.value === nextModel)
-        let activeCat = currentCat
 
+        // Apply the selected model immediately so slow background catalog probes never make the picker feel stuck.
+        setDraft((cur) => {
+          if (!cur || cur.id !== targetAgentId) return cur
+          let nextReasoning = cur.reasoning || ''
+          if (preCheck.explicitlyUnsupported) {
+            nextReasoning = ''
+          } else if (preCheck.options.length > 0 && nextReasoning && !preCheck.options.some(o => o.value === nextReasoning)) {
+            nextReasoning = ''
+          }
+          return {
+            ...cur,
+            model: nextModel,
+            reasoning: nextReasoning,
+            reasoningConfigId: currentCat?.reasoningConfigId || cur.reasoningConfigId || '',
+          }
+        })
+        setDirty(true)
+        setNote('')
+
+        let activeCat = currentCat
         if (nextModel && currentCat && !Array.isArray(modelEntry?.effortOptions)) {
           const probed = await loadCatalog(targetAgentId, false, nextModel)
           if (probed) activeCat = probed
@@ -4475,7 +4518,7 @@ window.__ModuleLoader__.load({
         const linked = resolveReasoningForModel(activeCat, nextModel)
         let applied = false
         setDraft((cur) => {
-          if (!cur || cur.id !== targetAgentId) return cur
+          if (!cur || cur.id !== targetAgentId || cur.model !== nextModel) return cur
           applied = true
           let nextReasoning = cur.reasoning || ''
           if (linked.explicitlyUnsupported) {
@@ -4485,13 +4528,11 @@ window.__ModuleLoader__.load({
           }
           return {
             ...cur,
-            model: nextModel,
             reasoning: nextReasoning,
             reasoningConfigId: activeCat?.reasoningConfigId || cur.reasoningConfigId || '',
           }
         })
         if (applied) {
-          setDirty(true)
           setNote(preCheck.options.length > 0 || activeCat ? '已根据所选模型同步原始推理档位。' : '')
         }
       }

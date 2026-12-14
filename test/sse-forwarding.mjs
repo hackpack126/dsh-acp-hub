@@ -74,8 +74,32 @@ assert.ok(/^event: snapshot$/m.test(text), 'initial snapshot must still be sent'
 await reader.cancel().catch(() => {})
 await Promise.race([pump, new Promise(r => setTimeout(r, 200))])
 
+// Verify bounded SSE lifetime rotation (prevents DSH Desktop update drain timeout)
+// and idle `?after=<seq>` snapshot elision.
+const { getHubEventSeq } = await import('../lib/sse-hub.js')
+const currentSeq = getHubEventSeq()
+const resRot = await eventsRoute.fetch(new Request(`http://x/api/acp-hub.events?after=${currentSeq}&maxMs=220`), ctx)
+const rotReader = resRot.body.getReader()
+const rotChunks = []
+const t0 = Date.now()
+const guardTimer = setTimeout(() => {}, 2000)
+try {
+  for (;;) {
+    const { done, value } = await rotReader.read()
+    if (done) break
+    rotChunks.push(decoder.decode(value, { stream: true }))
+  }
+} finally {
+  clearTimeout(guardTimer)
+}
+const elapsed = Date.now() - t0
+const rotText = rotChunks.join('')
+assert.ok(elapsed < 1500, `SSE rotation must close cleanly within maxMs budget (took ${elapsed}ms)`)
+assert.ok(/^event: rotate$/m.test(rotText), 'SSE stream must emit rotate event before closing')
+assert.ok(!/^event: snapshot$/m.test(rotText), 'idle rotation reconnect with matching after=<seq> must skip redundant snapshot')
+
 if (prevHome === undefined) delete process.env.DSH_HOME
 else process.env.DSH_HOME = prevHome
 try { rmSync(tmpHome, { recursive: true, force: true }) } catch {}
 
-console.log('SSE_FORWARDING_OK: hub-wide events reach the client under their own names')
+console.log('SSE_FORWARDING_OK: hub-wide events reach the client under their own names & rotate cleanly')
