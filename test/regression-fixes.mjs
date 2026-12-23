@@ -889,6 +889,24 @@ try {
     assert.equal(brokenMulti.changed, true)
     assert.equal(brokenMulti.countUnavailable, true, 'multi-repo diff must mark countUnavailable when sub-repo count is unavailable')
     assert.equal(brokenMulti.totalFilesCount, undefined, 'must not fabricate totalFilesCount=0 when all sub-repo counts are unavailable')
+
+    // #8: dsh-acp launch & spawn args auto-fallback between app.asar and unpacked app
+    const fakeResRoot = join(tmpRoot, 'dsh-install', 'resources')
+    const unpackedBin = join(fakeResRoot, 'app', 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')
+    mkdirSync(dirname(unpackedBin), { recursive: true })
+    writeFileSync(unpackedBin, '// fake bin\n', 'utf8')
+    const staleAsarBin = join(fakeResRoot, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')
+    assert.equal(indexMod.resolveDshResourcePath(staleAsarBin), unpackedBin, 'stale app.asar path must fall back to unpacked app path')
+    const spawned = indexMod.buildSpawnArgv(join(tmpRoot, 'dsh-install', 'DeepSeek Harness.exe'), [staleAsarBin, '--profile', 'acp'])
+    assert.equal(spawned[1], unpackedBin, 'buildSpawnArgv must rewrite stale app.asar entry arg to unpacked app path')
+    const launchCfg = indexMod.resolveDshAcpLaunch({
+      resourcesPath: fakeResRoot,
+      execPath: process.execPath,
+      installDir: '',
+      nodeExecutable: process.execPath,
+      winDefaultDirs: [],
+    })
+    assert.deepEqual(launchCfg.args, [unpackedBin, '--profile', 'acp'])
   } finally {
     if (prevOpsHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = prevOpsHome

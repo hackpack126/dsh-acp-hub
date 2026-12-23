@@ -593,29 +593,59 @@ export function resolveAntigravityExecutable(homeOverride = null) {
   return null
 }
 
-export function resolveDshAcpLaunch() {
-  const winDefaultDirs = process.platform === 'win32'
-    ? [
-      process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'Programs', 'DeepSeek Harness') : '',
-      process.env.ProgramFiles ? join(process.env.ProgramFiles, 'DeepSeek Harness') : '',
-    ].filter(Boolean)
-    : []
-  const resourcesInstallDir = typeof process.resourcesPath === 'string' && process.resourcesPath
-    ? join(process.resourcesPath, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh')
-    : ''
-  const candidateInstallDirs = [
-    process.env.DSH_INSTALL_DIR || '',
-    resourcesInstallDir,
-    ...winDefaultDirs.map(d => join(d, 'resources', 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh')),
+const DSH_RESOURCE_LAYOUTS = ['app', 'app.asar', 'app.asar.unpacked']
+
+export function resolveDshResourcePath(entryPath, checkExists = existsSync) {
+  const raw = String(entryPath ?? '')
+  const match = /^(.*[/\\]resources)[/\\](app\.asar\.unpacked|app\.asar|app)([/\\].+)$/i.exec(raw)
+  if (!match) return raw
+  const [, resourcesDir, currentLayout, tail] = match
+  const relTail = tail.replace(/^[/\\]+/, '')
+  if (checkExists(raw)) return raw
+  for (const layout of DSH_RESOURCE_LAYOUTS) {
+    if (layout.toLowerCase() === currentLayout.toLowerCase()) continue
+    const candidate = join(resourcesDir, layout, relTail)
+    if (checkExists(candidate)) return candidate
+  }
+  if (currentLayout.toLowerCase() !== 'app.asar' && !process.versions?.electron) {
+    const asarFile = join(resourcesDir, 'app.asar')
+    if (checkExists(asarFile)) return join(asarFile, relTail)
+  }
+  return raw
+}
+
+export function resolveDshAcpLaunch(options = {}) {
+  const checkExists = options.existsSync || existsSync
+  const checkExecutable = options.isExecutableFile || isExecutableFile
+  const resourcesPath = options.resourcesPath !== undefined
+    ? options.resourcesPath
+    : (typeof process.resourcesPath === 'string' ? process.resourcesPath : '')
+  const winDefaultDirs = options.winDefaultDirs !== undefined
+    ? options.winDefaultDirs
+    : (process.platform === 'win32'
+      ? [
+        process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'Programs', 'DeepSeek Harness') : '',
+        process.env.ProgramFiles ? join(process.env.ProgramFiles, 'DeepSeek Harness') : '',
+      ].filter(Boolean)
+      : [])
+  const resourceRoots = [
+    resourcesPath,
+    ...winDefaultDirs.map(d => join(d, 'resources')),
   ].filter(Boolean)
-  const installDir = candidateInstallDirs.find(dir => existsSync(join(dir, 'lib', 'bin.js'))) || ''
+  const candidateInstallDirs = [
+    options.installDir ?? process.env.DSH_INSTALL_DIR ?? '',
+    ...resourceRoots.flatMap(resDir =>
+      DSH_RESOURCE_LAYOUTS.map(layout => join(resDir, layout, 'dsh', 'node_modules', '@deepseek-ai', 'dsh'))),
+  ].filter(Boolean)
+  const installDir = candidateInstallDirs.find(dir => checkExists(join(dir, 'lib', 'bin.js'))) || ''
   const dshBin = installDir ? join(installDir, 'lib', 'bin.js') : ''
+  const execPath = options.execPath !== undefined ? options.execPath : process.execPath
   const candidateExes = [
-    process.env.DSH_NODE_EXECUTABLE || '',
-    (typeof process.execPath === 'string' && /deepseek harness/i.test(process.execPath)) ? process.execPath : '',
+    options.nodeExecutable ?? process.env.DSH_NODE_EXECUTABLE ?? '',
+    (typeof execPath === 'string' && /deepseek harness/i.test(execPath)) ? execPath : '',
     ...winDefaultDirs.map(d => join(d, 'DeepSeek Harness.exe')),
   ].filter(Boolean)
-  const candidateExe = candidateExes.find(exe => isExecutableFile(exe)) || ''
+  const candidateExe = candidateExes.find(exe => checkExecutable(exe)) || ''
   if (candidateExe && dshBin) {
     return {
       command: candidateExe,
@@ -673,7 +703,9 @@ export function resolveExecutable(command) {
  * for other batch files, wrap with `cmd.exe /d /s /c`.
  */
 export function buildSpawnArgv(resolvedCommand, args = []) {
-  const argList = Array.isArray(args) ? args : []
+  const argList = (Array.isArray(args) ? args : []).map(arg => (
+    typeof arg === 'string' ? resolveDshResourcePath(arg) : arg
+  ))
   if (process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(String(resolvedCommand || ''))) {
     try {
       const shimDir = dirname(resolvedCommand)
