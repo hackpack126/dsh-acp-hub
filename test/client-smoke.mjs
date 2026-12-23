@@ -97,6 +97,7 @@ const sandbox = {
   Error,
   Promise,
   Symbol,
+  URL,
   encodeURIComponent,
   decodeURIComponent,
 }
@@ -317,6 +318,219 @@ const turnTailHit = T.AcpTurnCheckpointTail({ sessionId: 'session-acp-test-1', t
 assert.equal(turnTailHit?.props?.className, 'acpTurnTail', 'turn 1 with diff must render checkpoint tail card')
 assert.equal(T.AcpTurnCheckpointTail({ sessionId: 'session-acp-test-1', turn: { turn: 2 } }), null, 'turn without changed diff must return null')
 assert.equal(T.AcpTurnCheckpointTail({ sessionId: 'session-main-1', turn: { turn: 1 } }), null, 'non-ACP session must return null')
+
+// 4c. Verify file:// URI helpers, checkpoint chip context menu props, and delegated interceptor
+const findNodes = (node, pred, out = []) => {
+  if (!node) return out
+  if (Array.isArray(node)) {
+    for (const item of node) findNodes(item, pred, out)
+    return out
+  }
+  if (typeof node !== 'object') return out
+  if (pred(node)) out.push(node)
+  findNodes(node.children, pred, out)
+  return out
+}
+const fileBtns = findNodes(turnTailHit, n => n.type === 'button' && n.props?.className === 'acpTurnFileBtn')
+assert.ok(fileBtns.length >= 2, 'checkpoint tail must render file chip buttons')
+assert.equal(typeof fileBtns[0].props.onContextMenu, 'function', 'checkpoint chip must bind onContextMenu')
+assert.equal(typeof fileBtns[0].props.onKeyDown, 'function', 'checkpoint chip must bind onKeyDown')
+
+const toPlain = v => (v === null || v === undefined ? v : JSON.parse(JSON.stringify(v)))
+assert.deepEqual(
+  toPlain(T.parseFileUriToLocalPath('file:///D:/stock/a-share-intel/midday_scan.py#L69-L79')),
+  { path: 'D:/stock/a-share-intel/midday_scan.py', line: 69 },
+)
+assert.deepEqual(
+  toPlain(T.parseFileUriToLocalPath('file:///C:/my%20dir/note.md:12')),
+  { path: 'C:/my dir/note.md', line: 12 },
+)
+assert.deepEqual(
+  toPlain(T.parseFileUriToLocalPath('file:///Users/dev/app.ts')),
+  { path: '/Users/dev/app.ts' },
+)
+assert.equal(T.parseFileUriToLocalPath('https://example.com/a.py'), null)
+assert.deepEqual(
+  toPlain(T.parseFileUriToLocalPath('file:///D:/a.py?foo=1')),
+  { path: 'D:/a.py' },
+)
+assert.deepEqual(
+  toPlain(T.parseFileUriToLocalPath('file:///D:/a.py?v=2#L33-L40')),
+  { path: 'D:/a.py', line: 33 },
+)
+assert.deepEqual(
+  toPlain(T.parseFileUriToLocalPath('file:///D:/a.py:0')),
+  { path: 'D:/a.py' },
+)
+assert.deepEqual(
+  toPlain(T.parseFileUriToLocalPath('file:///D:/a.py:20-10')),
+  { path: 'D:/a.py' },
+)
+assert.equal(
+  T.buildSessionFileResourceAddress('session-acp-1', 'D:\\a\\b c.py'),
+  'dsh-resource://file/session/session-acp-1/D:/a/b%20c.py',
+)
+
+// Test contextMenu dispatch on checkpoint chip + delegated file:// click/contextmenu interceptor
+const openedMenus = []
+const openedResources = []
+const openedDesktop = []
+const docListeners = new Map()
+const prevAdd = sandbox.document.addEventListener
+const prevRemove = sandbox.document.removeEventListener
+sandbox.document.addEventListener = (type, fn, opts) => {
+  if (!docListeners.has(type)) docListeners.set(type, [])
+  docListeners.get(type).push({ fn, opts })
+}
+sandbox.document.removeEventListener = (type, fn) => {
+  const arr = docListeners.get(type)
+  if (!arr) return
+  docListeners.set(type, arr.filter(x => x.fn !== fn))
+}
+const prevRuntimeGet = mockCtx.get
+mockCtx.get = (svc) => {
+  if (svc === 'contextMenus') return { open(target, point) { openedMenus.push({ target, point }) } }
+  if (svc === 'sidebarRight') return { openResource(url, opts) { openedResources.push({ url, opts }) } }
+  if (svc === 'remote') {
+    return {
+      workspaceFiles: {
+        async stat(_sid, path) {
+          if (path.endsWith('ashare-fix-1221')) {
+            return { ok: false, error: { code: 'workspace-file/not-regular-file', details: { kind: 'directory' } } }
+          }
+          if (path.endsWith('linked-file.py')) {
+            return { ok: false, error: { code: 'workspace-file/not-regular-file', details: { kind: 'symlink' } } }
+          }
+          return { ok: true, value: { absolutePath: path } }
+        },
+      },
+      desktopFiles: {
+        async open(req) {
+          openedDesktop.push(req)
+          return { ok: true }
+        },
+      },
+    }
+  }
+  return prevRuntimeGet(svc)
+}
+
+let prevented = 0
+let stopped = 0
+fileBtns[0].props.onContextMenu({
+  clientX: 120,
+  clientY: 240,
+  defaultPrevented: false,
+  preventDefault() { prevented += 1 },
+  stopPropagation() { stopped += 1 },
+  currentTarget: { focus() {} },
+})
+assert.equal(prevented, 1)
+assert.equal(stopped, 1)
+assert.equal(openedMenus.length, 1)
+assert.deepEqual(toPlain(openedMenus[0].target), {
+  kind: 'file',
+  value: { sessionId: 'session-acp-test-1', path: 'index.js' },
+})
+
+const detachInterceptor = T.installAcpFileLinkInterceptor()
+const mkEvent = (href, sessionId, extra = {}) => {
+  let dp = false
+  let sp = false
+  const anchor = {
+    getAttribute: k => (k === 'href' ? href : null),
+    getBoundingClientRect: () => ({ left: 10, bottom: 20 }),
+    focus() {},
+    closest: sel => (sel === '[data-conversation-session]' ? { dataset: { conversationSession: sessionId } } : null),
+  }
+  return {
+    ev: {
+      button: 0,
+      clientX: 44,
+      clientY: 55,
+      defaultPrevented: false,
+      target: { closest: sel => (sel === 'a[href]' ? anchor : null) },
+      preventDefault() { dp = true; this.defaultPrevented = true },
+      stopPropagation() { sp = true },
+      ...extra,
+    },
+    wasPrevented: () => dp,
+    wasStopped: () => sp,
+  }
+}
+
+// File link click & contextmenu inside ACP session
+const fileClick = mkEvent('file:///D:/stock/a-share-intel/src/utils/release.py#L15-L20', 'session-acp-test-1')
+for (const l of docListeners.get('click') || []) l.fn(fileClick.ev)
+assert.equal(fileClick.wasPrevented(), true)
+await new Promise(r => setTimeout(r, 10))
+assert.equal(openedResources.length, 1)
+assert.equal(openedResources[0].url, 'dsh-resource://file/session/session-acp-test-1/D:/stock/a-share-intel/src/utils/release.py')
+assert.deepEqual(toPlain(openedResources[0].opts), { params: { line: 15 } })
+
+// Directory link click & contextmenu inside ACP session
+const dirClick = mkEvent('file:///C:/Users/Li/Documents/deepseek-harness/default-workspace/ashare-fix-1221', 'session-acp-test-1')
+for (const l of docListeners.get('click') || []) l.fn(dirClick.ev)
+await new Promise(r => setTimeout(r, 10))
+assert.equal(openedDesktop.length, 1)
+assert.deepEqual(toPlain(openedDesktop[0]), { path: 'C:/Users/Li/Documents/deepseek-harness/default-workspace/ashare-fix-1221', action: 'reveal' })
+
+const dirMenu = mkEvent('file:///C:/Users/Li/Documents/deepseek-harness/default-workspace/ashare-fix-1221', 'session-acp-test-1')
+for (const l of docListeners.get('contextmenu') || []) l.fn(dirMenu.ev)
+assert.equal(dirMenu.wasPrevented(), true)
+await new Promise(r => setTimeout(r, 10))
+assert.equal(openedMenus.length, 2)
+assert.deepEqual(toPlain(openedMenus[1].target), {
+  kind: 'directory',
+  value: { sessionId: 'session-acp-test-1', path: 'C:/Users/Li/Documents/deepseek-harness/default-workspace/ashare-fix-1221' },
+})
+
+// Symlink to a file must NOT be treated as a directory (shared not-regular-file code).
+const symlinkMenu = mkEvent('file:///D:/repo/linked-file.py', 'session-acp-test-1')
+for (const l of docListeners.get('contextmenu') || []) l.fn(symlinkMenu.ev)
+await new Promise(r => setTimeout(r, 10))
+assert.equal(openedMenus.length, 3)
+assert.deepEqual(toPlain(openedMenus[2].target), {
+  kind: 'file',
+  value: { sessionId: 'session-acp-test-1', path: 'D:/repo/linked-file.py' },
+})
+const symlinkClick = mkEvent('file:///D:/repo/linked-file.py', 'session-acp-test-1')
+for (const l of docListeners.get('click') || []) l.fn(symlinkClick.ev)
+await new Promise(r => setTimeout(r, 10))
+assert.equal(openedDesktop.length, 1, 'symlink file click must not trigger directory reveal')
+assert.equal(openedResources.length, 2)
+assert.equal(openedResources[1].url, 'dsh-resource://file/session/session-acp-test-1/D:/repo/linked-file.py')
+
+// file:/// URL with a query string: query is dropped and the local file opens.
+const queryClick = mkEvent('file:///D:/stock/a-share-intel/reports/latest.html?v=2', 'session-acp-test-1')
+for (const l of docListeners.get('click') || []) l.fn(queryClick.ev)
+await new Promise(r => setTimeout(r, 10))
+assert.equal(openedResources.length, 3)
+assert.equal(openedResources[2].url, 'dsh-resource://file/session/session-acp-test-1/D:/stock/a-share-intel/reports/latest.html')
+
+// Modifier-clicks (Ctrl/Cmd/Shift/Alt) use the same local-file action, never native file:///.
+for (const mods of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { altKey: true }]) {
+  const before = openedResources.length
+  const modClick = mkEvent('file:///D:/stock/a-share-intel/src/utils/release.py', 'session-acp-test-1', mods)
+  for (const l of docListeners.get('click') || []) l.fn(modClick.ev)
+  assert.equal(modClick.wasPrevented(), true, `modifier click ${Object.keys(mods)[0]} must be intercepted`)
+  await new Promise(r => setTimeout(r, 10))
+  assert.equal(openedResources.length, before + 1)
+  assert.equal(openedResources[before].url, 'dsh-resource://file/session/session-acp-test-1/D:/stock/a-share-intel/src/utils/release.py')
+}
+
+// Non-ACP session must NOT be intercepted
+const mainClick = mkEvent('file:///D:/stock/a-share-intel/src/utils/release.py', 'session-main-1')
+for (const l of docListeners.get('click') || []) l.fn(mainClick.ev)
+assert.equal(mainClick.wasPrevented(), false)
+
+detachInterceptor()
+assert.equal((docListeners.get('click') || []).length, 0, 'click listener must be detached')
+assert.equal((docListeners.get('contextmenu') || []).length, 0, 'contextmenu listener must be detached')
+assert.equal((docListeners.get('keydown') || []).length, 0, 'keydown listener must be detached')
+mockCtx.get = prevRuntimeGet
+sandbox.document.addEventListener = prevAdd
+sandbox.document.removeEventListener = prevRemove
 
 // 5. Verify clean teardown removes injected <style>
 for (const ef of effects) {

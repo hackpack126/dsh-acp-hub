@@ -3237,6 +3237,325 @@ export function extractAcpChunkText(content) {
   return ''
 }
 
+function parseFileUriDestination(rawDest) {
+  const value = String(rawDest ?? '').trim()
+  if (!/^file:\/\//i.test(value)) return null
+  const hashIdx = value.indexOf('#')
+  const beforeHash = hashIdx >= 0 ? value.slice(0, hashIdx) : value
+  const fragment = hashIdx >= 0 ? value.slice(hashIdx) : ''
+  let parsed
+  try {
+    // Query strings on file: URLs carry no filesystem meaning; URL parsing
+    // drops them from pathname, matching how paths are resolved below.
+    parsed = new URL(beforeHash)
+  } catch {
+    return null
+  }
+  if (parsed.protocol !== 'file:') return null
+  const host = parsed.hostname
+  const pathname = parsed.pathname || ''
+  let decodedPath
+  try {
+    decodedPath = decodeURIComponent(pathname)
+  } catch {
+    return null
+  }
+  if (!decodedPath || /[\u0000-\u001f\u007f]/.test(decodedPath)) return null
+  let localPath
+  if (host && host.toLowerCase() !== 'localhost') {
+    localPath = `//${host}${pathname}`
+  } else if (/^\/[a-z]:(?:[\\/]|$)/i.test(decodedPath)) {
+    // file:///C:/foo/bar -> C:/foo/bar (preserve percent-encoding except drive colon)
+    localPath = pathname.slice(1).replace(/^([a-z])%3a/i, '$1:')
+  } else {
+    localPath = pathname
+  }
+  let decodedForCheck
+  try {
+    decodedForCheck = decodeURIComponent(localPath)
+  } catch {
+    return null
+  }
+  if (/[\u0000-\u001f\u007f]/.test(decodedForCheck)) return null
+  const destination = `${localPath}${fragment}`
+  const needsAngles = /[\s()<>]/.test(destination) && !/[<>]/.test(destination)
+  return {
+    localPath: decodedForCheck,
+    destination: needsAngles ? `<${destination}>` : destination,
+  }
+}
+
+/**
+ * Rewrite Markdown `file://` link destinations into DSH-native local file paths
+ * so DSH's MarkdownFileLink handles both left-click sidebar preview and right-click
+ * context menus. Skips fenced/indented code blocks (including inside blockquotes
+ * and list items) and inline code spans (including multi-line spans).
+ */
+export function normalizeFileUriLinksInMarkdown(input, { isDirectory = null } = {}) {
+  const source = String(input ?? '')
+  if (!/file:\/\//i.test(source)) return source
+  const rewriteLinkDestinations = (segment) => {
+    let out = ''
+    let pos = 0
+    while (pos < segment.length) {
+      const marker = segment.indexOf('](', pos)
+      if (marker < 0) {
+        out += segment.slice(pos)
+        break
+      }
+      const destStart = marker + 2
+      let uri = ''
+      let uriEnd = -1
+      if (segment[destStart] === '<') {
+        const closeAngle = segment.indexOf('>', destStart + 1)
+        if (closeAngle > destStart + 1) {
+          const inside = segment.slice(destStart + 1, closeAngle)
+          if (/^file:\/\//i.test(inside) && !/[\r\n]/.test(inside)) {
+            uri = inside
+            uriEnd = closeAngle + 1
+          }
+        }
+      } else if (/^file:\/\//i.test(segment.slice(destStart, destStart + 7))) {
+        // Bare destinations may contain balanced parentheses (CommonMark).
+        let depth = 0
+        let i = destStart
+        while (i < segment.length) {
+          const ch = segment[i]
+          if (ch === '\\' && i + 1 < segment.length) { i += 2; continue }
+          if (ch === '(') { depth += 1; i += 1; continue }
+          if (ch === ')') {
+            if (depth === 0) break
+            depth -= 1
+            i += 1
+            continue
+          }
+          if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '<' || ch === '>') break
+          i += 1
+        }
+        if (depth === 0 && i > destStart) {
+          uri = segment.slice(destStart, i)
+          uriEnd = i
+        }
+      }
+      const tailMatch = uriEnd >= 0
+        ? /^(?:\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'))?\s*\)/.exec(segment.slice(uriEnd))
+        : null
+      const parsed = uriEnd >= 0 && tailMatch ? parseFileUriDestination(uri) : null
+      let keepAsIs = !parsed
+      if (parsed && typeof isDirectory === 'function') {
+        try {
+          if (isDirectory(parsed.localPath)) keepAsIs = true
+        } catch {}
+      }
+      if (keepAsIs) {
+        out += segment.slice(pos, marker + 2)
+        pos = marker + 2
+        continue
+      }
+      const tail = tailMatch[0]
+      out += segment.slice(pos, marker) + '](' + parsed.destination + tail
+      pos = uriEnd + tail.length
+    }
+    return out
+  }
+
+  // Content used for block classification: peel leading blockquote markers.
+  const stripBlockquotes = (line) => {
+    let content = line
+    let quote = false
+    for (;;) {
+      const match = /^ {0,3}> ?/.exec(content)
+      if (!match) break
+      quote = true
+      content = content.slice(match[0].length)
+    }
+    return { content, quote }
+  }
+  const findBacktickRun = (line, from) => {
+    const index = line.indexOf('`', from)
+    if (index < 0) return null
+    let length = 1
+    while (index + length < line.length && line[index + length] === '`') length += 1
+    return { index, length }
+  }
+  const findMatchingRun = (line, from, length) => {
+    let pos = from
+    for (;;) {
+      const run = findBacktickRun(line, pos)
+      if (!run) return -1
+      if (run.length === length) return run.index
+      pos = run.index + run.length
+    }
+  }
+  const isEscaped = (line, index) => {
+    let count = 0
+    for (let p = index - 1; p >= 0 && line[p] === '\\'; p -= 1) count += 1
+    return count % 2 === 1
+  }
+  // Process one non-code line, carrying an open multi-line inline code span.
+  // Conservative on purpose: when a backtick run has no closer on this line,
+  // the rest of the paragraph is left untouched rather than risking edits
+  // inside a code span that closes on a later line.
+  const processInline = (line, pending) => {
+    let out = ''
+    let i = 0
+    if (pending > 0) {
+      const closeIdx = findMatchingRun(line, 0, pending)
+      if (closeIdx < 0) return { text: out + line, pending }
+      out += line.slice(0, closeIdx + pending)
+      i = closeIdx + pending
+      pending = 0
+    }
+    for (;;) {
+      const run = findBacktickRun(line, i)
+      if (!run) {
+        out += rewriteLinkDestinations(line.slice(i))
+        return { text: out, pending }
+      }
+      if (isEscaped(line, run.index)) {
+        out += rewriteLinkDestinations(line.slice(i, run.index + 1))
+        i = run.index + 1
+        continue
+      }
+      const closeIdx = findMatchingRun(line, run.index + run.length, run.length)
+      if (closeIdx < 0) {
+        out += line.slice(i)
+        return { text: out, pending: run.length }
+      }
+      out += rewriteLinkDestinations(line.slice(i, run.index))
+      out += line.slice(run.index, closeIdx + run.length)
+      i = closeIdx + run.length
+    }
+  }
+
+  const parts = source.split(/(\r?\n)/)
+  let fenceChar = ''
+  let fenceLen = 0
+  let fenceQuote = false
+  let fenceIndent = 0
+  let pendingTicks = 0
+  let pendingQuote = false
+  let prevBlank = true
+  let inIndentedCode = false
+  for (let idx = 0; idx < parts.length; idx += 2) {
+    const line = parts[idx]
+    const { content, quote } = stripBlockquotes(line)
+    if (fenceChar) {
+      if (fenceQuote && !quote) {
+        // The blockquote ended without a closing fence; resume normal handling.
+        fenceChar = ''
+        fenceLen = 0
+        fenceQuote = false
+        fenceIndent = 0
+      } else {
+        if (fenceQuote === quote) {
+          const closeMatch = /^([ \t]*)(`+|~+)[ \t]*$/.exec(content)
+          if (closeMatch && closeMatch[2][0] === fenceChar && closeMatch[2].length >= fenceLen
+            && closeMatch[1].replace(/\t/g, '    ').length <= fenceIndent + 3) {
+            fenceChar = ''
+            fenceLen = 0
+            fenceQuote = false
+            fenceIndent = 0
+          }
+        }
+        prevBlank = false
+        inIndentedCode = false
+        parts[idx] = line
+        continue
+      }
+    }
+    // A blank line ends the paragraph (and any open multi-line inline code).
+    if (/^[ \t]*$/.test(content)) {
+      pendingTicks = 0
+      pendingQuote = false
+      prevBlank = true
+      inIndentedCode = false
+      parts[idx] = line
+      continue
+    }
+    // Indented code block (4+ spaces or a tab): leave the line untouched.
+    // A nested list item following a non-blank line (without an active indented
+    // code block) is prose structure rather than a code block.
+    const isIndented = /^(?: {4,}|\t)/.test(content)
+    const isNestedListItem = /^ {4,}(?:[-+*]|\d{1,9}[.)])[ \t]+/.test(content)
+    if (isIndented && (inIndentedCode || prevBlank || !isNestedListItem)) {
+      pendingTicks = 0
+      pendingQuote = false
+      prevBlank = false
+      inIndentedCode = true
+      parts[idx] = line
+      continue
+    }
+    inIndentedCode = false
+    if (quote !== pendingQuote) {
+      pendingTicks = 0
+      pendingQuote = quote
+    }
+    // Fenced code opener: top-level, inside a blockquote, or after a list marker.
+    const listStripped = content.replace(/^ {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+/, '')
+    const topCandidate = content.replace(/^ {0,3}/, '')
+    const openMatch = /^(`{3,}|~{3,})(.*)$/.exec(topCandidate)
+      || (listStripped !== content ? /^(`{3,}|~{3,})(.*)$/.exec(listStripped) : null)
+    if (openMatch) {
+      const marker = openMatch[1]
+      const info = openMatch[2] || ''
+      if (marker[0] === '~' || !info.includes('`')) {
+        fenceChar = marker[0]
+        fenceLen = marker.length
+        fenceQuote = quote
+        fenceIndent = Math.max(0, content.indexOf(marker))
+        pendingTicks = 0
+        pendingQuote = false
+        prevBlank = false
+        parts[idx] = line
+        continue
+      }
+    }
+    // Other block boundaries end a paragraph: headings, list items, thematic breaks.
+    if (/^ {0,3}(?:#{1,6}(?:[ \t]|$)|(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)|(?:([-*_])(?:[ \t]*\1){2,})[ \t]*$)/.test(content)) {
+      pendingTicks = 0
+    }
+    const processed = processInline(line, pendingTicks)
+    parts[idx] = processed.text
+    pendingTicks = processed.pending
+    pendingQuote = pendingTicks > 0 ? quote : false
+    prevBlank = false
+  }
+  return parts.join('')
+}
+
+/**
+ * Predicate for Markdown file-URI normalization: true keeps the link as file:///.
+ * - Local directories return true so their links stay for the client interceptor.
+ * - UNC/network paths are never probed synchronously (a stat on an unreachable
+ *   share can block the Host event loop for seconds); they are preserved as-is
+ *   and resolved asynchronously by the client interceptor.
+ * - POSIX-style paths are not stat'ed on Windows (Node would resolve them
+ *   against the current drive root, e.g. /Users -> C:\Users).
+ */
+function isExistingDirectoryPath(localPath, cache = null) {
+  const clean = String(localPath ?? '').replace(/:(\d+)(?::\d+|-(\d+))?$/, '')
+  if (!clean) return false
+  if (cache && cache.has(clean)) return cache.get(clean)
+  let result = false
+  if (/^(?:\\\\|\/\/)/.test(clean)) {
+    result = true
+  } else {
+    const isDriveRooted = /^[A-Za-z]:(?:[\\/]|$)/.test(clean)
+    const isPosixAbsolute = clean.startsWith('/')
+    const canProbe = process.platform === 'win32' ? isDriveRooted : isPosixAbsolute
+    if (canProbe) {
+      try {
+        result = statSync(clean).isDirectory()
+      } catch {
+        result = false
+      }
+    }
+  }
+  if (cache) cache.set(clean, result)
+  return result
+}
+
 export class AcpMirrorStream {
   constructor(ctx, session, modelLabel, turnNo = 1, options = {}) {
     this.ctx = ctx
@@ -3367,6 +3686,16 @@ export class AcpMirrorStream {
     if (!active) return
     this.activeBlock = undefined
     if (active.text === '' && active.type !== 'tool-call') return
+    if ((active.type === 'text' || active.type === 'reasoning') && active.block) {
+      const dirCache = new Map()
+      const normalized = normalizeFileUriLinksInMarkdown(active.block.text, {
+        isDirectory: path => isExistingDirectoryPath(path, dirCache),
+      })
+      if (normalized !== active.block.text) {
+        active.text = normalized
+        active.block.text = normalized
+      }
+    }
     this.chunk({ type: 'block-end', index: active.index, block: active.block })
   }
 

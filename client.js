@@ -7062,6 +7062,280 @@ window.__ModuleLoader__.load({
           : null)
     }
 
+    function parseFileUriToLocalPath(rawHref) {
+      const value = String(rawHref ?? '').trim()
+      if (!/^file:\/\//i.test(value)) return null
+      const hashIdx = value.indexOf('#')
+      const beforeHash = hashIdx >= 0 ? value.slice(0, hashIdx) : value
+      const fragment = hashIdx >= 0 ? value.slice(hashIdx + 1) : ''
+      let parsedUrl
+      try {
+        // Query strings on file: URLs are ignored by URL.pathname.
+        parsedUrl = new URL(beforeHash)
+      } catch {
+        return null
+      }
+      if (parsedUrl.protocol !== 'file:') return null
+      const host = parsedUrl.hostname
+      let decodedPath
+      try {
+        decodedPath = decodeURIComponent(parsedUrl.pathname || '')
+      } catch {
+        return null
+      }
+      if (!decodedPath || /[\u0000-\u001f\u007f]/.test(decodedPath)) return null
+      let localPath
+      if (host && host.toLowerCase() !== 'localhost') {
+        localPath = `//${host}${decodedPath}`
+      } else if (/^\/[a-z]:(?:[\\/]|$)/i.test(decodedPath)) {
+        localPath = decodedPath.slice(1)
+      } else {
+        localPath = decodedPath
+      }
+      let line
+      if (fragment) {
+        const fragMatch = /^L(\d+)(?:-L(\d+))?$/i.exec(fragment)
+        if (fragMatch) {
+          const startLine = Number(fragMatch[1])
+          const endLine = fragMatch[2] === undefined ? startLine : Number(fragMatch[2])
+          if (Number.isSafeInteger(startLine) && Number.isSafeInteger(endLine) && startLine >= 1 && endLine >= startLine) {
+            line = startLine
+          }
+        }
+      } else {
+        const suffixMatch = /:(\d+)(?::\d+|-(\d+))?$/.exec(localPath)
+        if (suffixMatch) {
+          const stripped = localPath.slice(0, -suffixMatch[0].length)
+          if (stripped) {
+            localPath = stripped
+            const startLine = Number(suffixMatch[1])
+            const endLine = suffixMatch[2] === undefined ? startLine : Number(suffixMatch[2])
+            if (Number.isSafeInteger(startLine) && Number.isSafeInteger(endLine) && startLine >= 1 && endLine >= startLine) {
+              line = startLine
+            }
+          }
+        }
+      }
+      if (!localPath) return null
+      return line !== undefined ? { path: localPath, line } : { path: localPath }
+    }
+
+    function buildSessionFileResourceAddress(sessionId, localPath) {
+      const encSeg = seg => encodeURIComponent(String(seg ?? '')).replace(/%3A/gi, ':')
+      const normalized = String(localPath ?? '').replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
+      const encPath = normalized.split('/').map(encSeg).join('/')
+      return `dsh-resource://file/session/${encSeg(sessionId)}/${encPath}`
+    }
+
+    async function probeWorkspaceEntryKind(sessionId, localPath, timeoutMs = 600) {
+      try {
+        const remote = runtimeCtx?.get?.('remote')
+        const statFn = remote?.workspaceFiles?.stat
+        if (typeof statFn !== 'function') return 'unknown'
+        const ctrl = typeof AbortController === 'function' ? new AbortController() : null
+        let timer = null
+        const timeoutPromise = new Promise((resolve) => {
+          timer = setTimeout(() => {
+            try { ctrl?.abort?.() } catch {}
+            resolve({ __timedOut: true })
+          }, timeoutMs)
+        })
+        const res = await Promise.race([
+          statFn(sessionId, localPath, ctrl ? ctrl.signal : undefined),
+          timeoutPromise,
+        ])
+        if (timer) clearTimeout(timer)
+        if (res && res.__timedOut) return 'unknown'
+        if (res && res.ok === true) return 'file'
+        if (res && res.error?.code === 'workspace-file/not-regular-file') {
+          // DSH uses this single code for every non-regular entry (directory,
+          // symlink, other); only an actual directory takes directory actions.
+          return res.error?.details?.kind === 'directory' ? 'directory' : 'unknown'
+        }
+        return 'missing'
+      } catch {
+        return 'unknown'
+      }
+    }
+
+    function openAcpLocalTarget(sessionId, parsed, point) {
+      if (!sessionId || !parsed?.path) return
+      const openSidebarFile = () => {
+        const sr = runtimeCtx?.get?.('sidebarRight')
+        if (!sr || typeof sr.openResource !== 'function') return
+        const url = buildSessionFileResourceAddress(sessionId, parsed.path)
+        const opts = parsed.line !== undefined ? { params: { line: parsed.line } } : undefined
+        try {
+          if (opts) sr.openResource(url, opts)
+          else sr.openResource(url)
+        } catch {}
+      }
+      void probeWorkspaceEntryKind(sessionId, parsed.path).then(async (kind) => {
+        if (kind === 'directory') {
+          const desktopFiles = runtimeCtx?.get?.('remote')?.desktopFiles
+          if (typeof desktopFiles?.open === 'function') {
+            try {
+              const res = await desktopFiles.open({ path: parsed.path, action: 'reveal' })
+              if (res?.ok !== false) return
+            } catch {}
+          }
+          // Fall back to directory context menu if desktop reveal is unavailable.
+          const menus = runtimeCtx?.get?.('contextMenus')
+          if (typeof menus?.open === 'function') {
+            try {
+              menus.open({ kind: 'directory', value: { sessionId, path: parsed.path } }, point || { x: 120, y: 120 })
+            } catch {}
+          }
+          return
+        }
+        openSidebarFile()
+      })
+    }
+
+    function openAcpFileContextMenu(sessionId, localPath, point, line) {
+      const menus = runtimeCtx?.get?.('contextMenus')
+      if (!menus || typeof menus.open !== 'function' || !sessionId || !localPath) return false
+      const target = {
+        kind: 'file',
+        value: {
+          sessionId,
+          path: localPath,
+          ...(line !== undefined ? { line } : {}),
+        },
+      }
+      try {
+        menus.open(target, point)
+        return true
+      } catch {
+        return false
+      }
+    }
+
+    function makeFileContextMenuProps(sessionId, localPath, line) {
+      if (!sessionId || !localPath) return {}
+      const triggerAt = (event, x, y) => {
+        if (event?.defaultPrevented) return
+        const menus = runtimeCtx?.get?.('contextMenus')
+        if (!menus || typeof menus.open !== 'function') return
+        event.preventDefault()
+        event.stopPropagation()
+        try { event.currentTarget?.focus?.({ preventScroll: true }) } catch {}
+        openAcpFileContextMenu(sessionId, localPath, { x, y }, line)
+      }
+      return {
+        onContextMenu(event) {
+          const isKb = event.clientX === 0 && event.clientY === 0
+          const rect = isKb ? event.currentTarget?.getBoundingClientRect?.() : null
+          triggerAt(event, rect ? rect.left : event.clientX, rect ? rect.bottom : event.clientY)
+        },
+        onKeyDown(event) {
+          if (event.defaultPrevented || event.repeat || event.nativeEvent?.isComposing
+            || event.ctrlKey || event.altKey || event.metaKey) return
+          if (!(event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey))) return
+          const rect = event.currentTarget?.getBoundingClientRect?.()
+          if (!rect) return
+          triggerAt(event, rect.left, rect.bottom)
+        },
+      }
+    }
+
+    function installAcpFileLinkInterceptor() {
+      if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') {
+        return () => {}
+      }
+      const resolveAcpFileAnchor = (event) => {
+        if (!event || event.defaultPrevented) return null
+        const target = event.target
+        if (!target || typeof target.closest !== 'function') return null
+        const anchor = target.closest('a[href]')
+        if (!anchor) return null
+        const href = anchor.getAttribute?.('href') || ''
+        if (!/^file:\/\//i.test(href)) return null
+        const sessionHost = anchor.closest?.('[data-conversation-session]')
+        const sessionId = sessionHost?.dataset?.conversationSession || sessionHost?.getAttribute?.('data-conversation-session') || ''
+        if (typeof sessionId !== 'string' || !sessionId.startsWith('session-acp-')) return null
+        const parsed = parseFileUriToLocalPath(href)
+        if (!parsed) return null
+        return { anchor, sessionId, parsed }
+      }
+
+      const onClick = (event) => {
+        // Modifier keys activate the same local-file action as a plain click;
+        // falling through would trigger the browser's blocked native file:/// navigation.
+        if (event.button !== 0) return
+        const hit = resolveAcpFileAnchor(event)
+        if (!hit) return
+        event.preventDefault()
+        event.stopPropagation()
+        openAcpLocalTarget(hit.sessionId, hit.parsed, { x: event.clientX, y: event.clientY })
+      }
+
+      const onContextMenu = (event) => {
+        const hit = resolveAcpFileAnchor(event)
+        if (!hit) return
+        const menus = runtimeCtx?.get?.('contextMenus')
+        if (!menus || typeof menus.open !== 'function') return
+        event.preventDefault()
+        event.stopPropagation()
+        const isKb = event.clientX === 0 && event.clientY === 0
+        const rect = isKb ? hit.anchor.getBoundingClientRect?.() : null
+        const point = {
+          x: rect ? rect.left : event.clientX,
+          y: rect ? rect.bottom : event.clientY,
+        }
+        try { hit.anchor.focus?.({ preventScroll: true }) } catch {}
+        void probeWorkspaceEntryKind(hit.sessionId, hit.parsed.path).then((kind) => {
+          const menuTarget = kind === 'directory'
+            ? { kind: 'directory', value: { sessionId: hit.sessionId, path: hit.parsed.path } }
+            : {
+              kind: 'file',
+              value: {
+                sessionId: hit.sessionId,
+                path: hit.parsed.path,
+                ...(hit.parsed.line !== undefined ? { line: hit.parsed.line } : {}),
+              },
+            }
+          try { menus.open(menuTarget, point) } catch {}
+        })
+      }
+
+      const onKeyDown = (event) => {
+        if (event.defaultPrevented || event.repeat || event.isComposing
+          || event.ctrlKey || event.altKey || event.metaKey) return
+        if (!(event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey))) return
+        const hit = resolveAcpFileAnchor(event)
+        if (!hit) return
+        const menus = runtimeCtx?.get?.('contextMenus')
+        if (!menus || typeof menus.open !== 'function') return
+        event.preventDefault()
+        event.stopPropagation()
+        const rect = hit.anchor.getBoundingClientRect?.()
+        const point = { x: rect ? rect.left : 0, y: rect ? rect.bottom : 0 }
+        void probeWorkspaceEntryKind(hit.sessionId, hit.parsed.path).then((kind) => {
+          const menuTarget = kind === 'directory'
+            ? { kind: 'directory', value: { sessionId: hit.sessionId, path: hit.parsed.path } }
+            : {
+              kind: 'file',
+              value: {
+                sessionId: hit.sessionId,
+                path: hit.parsed.path,
+                ...(hit.parsed.line !== undefined ? { line: hit.parsed.line } : {}),
+              },
+            }
+          try { menus.open(menuTarget, point) } catch {}
+        })
+      }
+
+      document.addEventListener('click', onClick, true)
+      document.addEventListener('contextmenu', onContextMenu, true)
+      document.addEventListener('keydown', onKeyDown, true)
+      return () => {
+        document.removeEventListener('click', onClick, true)
+        document.removeEventListener('contextmenu', onContextMenu, true)
+        document.removeEventListener('keydown', onKeyDown, true)
+      }
+    }
+
     function AcpTurnCheckpointTail({ sessionId, turn, openFile }) {
       const sid = typeof sessionId === 'string' ? sessionId : ''
       const isAcp = sid.startsWith('session-acp-')
@@ -7162,6 +7436,7 @@ window.__ModuleLoader__.load({
                   style: { border: 0, borderRadius: 0 },
                   disabled: isDeleted,
                   title: isDeleted ? `已删除：${f.path}` : `${f.status} ${f.path}`,
+                  ...(isDeleted ? {} : makeFileContextMenuProps(sid, targetPath)),
                   onClick: () => {
                     if (isDeleted) return
                     try { if (typeof openFile === 'function') openFile(targetPath) } catch {}
@@ -7207,6 +7482,8 @@ window.__ModuleLoader__.load({
 
       hubLiveStore.start()
       ctx.effect(() => () => { hubLiveStore.stop() }, 'acp-hub: sse live store')
+
+      ctx.effect(() => installAcpFileLinkInterceptor(), 'acp-hub: file-uri link & context menu interceptor')
 
       const bus = createResetBus()
 
@@ -7400,6 +7677,10 @@ window.__ModuleLoader__.load({
         antigravityQuotaCache,
         AcpTurnCheckpointTail,
         AcpFileDiffPanel,
+        parseFileUriToLocalPath,
+        buildSessionFileResourceAddress,
+        makeFileContextMenuProps,
+        installAcpFileLinkInterceptor,
         insertIntoAcpComposer,
         selectAcpSubagentComposer,
         selectNativeReadOnlySubagent,
